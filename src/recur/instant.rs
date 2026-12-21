@@ -363,7 +363,7 @@ impl IcalRecurTimelineExpand<'_> {
                         .periods
                         .binary_search_by_key(&occurrence.id, |(id, _)| *id)
                     {
-                        Ok(index) => start + timeline.periods[index].1,
+                        Ok(index) => start.saturating_add(timeline.periods[index].1),
                         Err(_) => timeline.span_at(occurrence.id).end(
                             occurrence.start,
                             start,

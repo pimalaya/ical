@@ -1,20 +1,52 @@
 #![no_main]
 
-//! Coverage-guided fuzz target for the recurrence layer. Four oracles:
+//! Coverage-guided fuzz target for the recurrence layer. Five oracles:
 //! decoding an arbitrary rule must never panic, expanding whatever decodes
 //! must never panic, an expansion must terminate and come out in
-//! chronological order, and skipping ahead must yield what the full walk
-//! yields from that point on.
+//! chronological order, skipping ahead must yield what the full walk yields
+//! from that point on, and expanding in a zone must yield the occurrences of
+//! the plain walk less those in a gap, the start kept, `COUNT` of them.
 //!
 //! The bound below is what makes the third oracle a test rather than a hang:
 //! an endless rule is legitimate, so the target takes a fixed prefix and checks
 //! that asking for it returns at all.
 
-use ical::recur::{IcalRecurDateTime, IcalRecurRule, expand::IcalRecurExpand};
+use std::sync::LazyLock;
+
+use ical::{
+    recur::{IcalRecurDateTime, IcalRecurRule, expand::IcalRecurExpand},
+    tz::{IcalTz, IcalTzTransitions},
+    tzdb,
+};
 use libfuzzer_sys::fuzz_target;
 
 /// How many occurrences one input is asked for.
 const TAKE: usize = 32;
+
+/// The zone an expansion is filtered by.
+static PARIS: LazyLock<IcalTz> = LazyLock::new(|| tzdb::zone("Europe/Paris", 2040).unwrap());
+
+/// Checks an expansion in a zone against the plain one, filtered by hand and
+/// counted after.
+fn in_zone(rule: &IcalRecurRule, start: IcalRecurDateTime) {
+    let endless = IcalRecurRule {
+        count: None,
+        ..rule.clone()
+    };
+    let count = rule.count.map_or(TAKE, |count| TAKE.min(count as usize));
+    let mut zone = IcalTzTransitions::of_zone(PARIS.clone());
+
+    let expected: Vec<_> = IcalRecurExpand::new(endless, start)
+        .filter(|at| *at == start || !zone.is_gap(*at))
+        .take(count)
+        .collect();
+    let zoned: Vec<_> = IcalRecurExpand::new(rule.clone(), start)
+        .in_zone(PARIS.clone())
+        .take(TAKE)
+        .collect();
+
+    assert_eq!(zoned, expected, "a zone filters more or less than gaps");
+}
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = core::str::from_utf8(data) else {
@@ -42,6 +74,8 @@ fuzz_target!(|data: &[u8]| {
         }
         previous = Some(*occurrence);
     }
+
+    in_zone(&rule, start);
 
     // NOTE: Skip to an occurrence and to the second after the one before it,
     // so both an exact hit and a gap are checked.

@@ -255,8 +255,11 @@ fn tells_the_local_time_an_instant_shows() {
         (at(2026, 11, 1, 7, 0), at(2026, 11, 1, 2, 0)),
     ];
 
+    let mut held = IcalTzTransitions::of_zone(zone.clone());
+
     for (utc, local) in cases {
         assert_eq!(zone.local(utc.seconds()), local, "{utc:?}");
+        assert_eq!(held.local(utc.seconds()), local, "{utc:?}");
     }
 }
 

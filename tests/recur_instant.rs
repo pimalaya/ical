@@ -219,6 +219,31 @@ fn an_instance_in_a_gap_is_dropped_and_not_counted() {
     );
 }
 
+/// 02:30 read at the offset before the gap is 01:30Z, which the Paris clock
+/// shows as 03:30 (RFC 5545 3.3.5).
+#[test]
+fn a_series_starting_in_a_gap_starts_past_it_and_is_counted_once() {
+    let raw = calendar(&format!(
+        "{ZONES}{}",
+        event(concat!(
+            "DTSTART;TZID=Europe/Paris:20260329T023000\r\n",
+            "DURATION:PT1H\r\n",
+            "RRULE:FREQ=DAILY;COUNT=3\r\n",
+        ))
+    ));
+
+    let instants = walk(&raw, utc(2026, 3, 1, 0, 0), utc(2026, 5, 1, 0, 0));
+
+    assert_eq!(
+        spans(&instants),
+        [
+            (utc(2026, 3, 29, 1, 30), utc(2026, 3, 29, 2, 30)),
+            (utc(2026, 3, 30, 0, 30), utc(2026, 3, 30, 1, 30)),
+            (utc(2026, 3, 31, 0, 30), utc(2026, 3, 31, 1, 30)),
+        ]
+    );
+}
+
 #[test]
 fn a_window_far_from_the_start_yields_its_occurrences_alone() {
     let raw = calendar(&format!(

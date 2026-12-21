@@ -18,6 +18,14 @@ mkdir -p fuzz/corpus/parse && cp tests/corpus/*/*.ics fuzz/corpus/parse/
 
 Off NixOS, `cargo install cargo-fuzz` and a nightly toolchain give the same `cargo fuzz run parse`.
 
+## The recur target
+
+The `recur` target fuzzes the recurrence layer: a start and a rule, one line each. Decoding and expanding never panic, occurrences come out in order, skipping ahead yields what the full walk yields, and an expansion in a zone yields the plain one's occurrences less those in a gap, the start kept, as many as `COUNT` says.
+
+## The jscalendar target
+
+The `jscalendar` target converts a calendar to JSCalendar and back, twice and in both versions, and walks its series on the timeline before and after. Nothing panics and no occurrence ends before it starts. Seed it as the `parse` target, under fuzz/corpus/jscalendar.
+
 ## The merge target
 
 The `merge` target fuzzes the three-way merge. Its input is three calendars separated by a NUL byte, so a mutation can move a line from one side to another.

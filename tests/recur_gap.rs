@@ -148,17 +148,23 @@ fn a_fold_instance_is_kept() {
     );
 }
 
+/// A start the rule names is written, so it stands alone; one it does not name
+/// leaves nothing.
 #[test]
-fn a_rule_whose_every_instance_is_in_a_gap_yields_nothing() {
+fn a_rule_whose_every_instance_is_in_a_gap_yields_no_more_than_its_start() {
     // The second Sunday of March at 02:30 is the transition itself, every
     // year: no period comes up barren, so the year cap is what ends the walk.
-    let mut dates = IcalRecurExpand::new(
-        rule("FREQ=YEARLY;BYMONTH=3;BYDAY=2SU;BYHOUR=2;BYMINUTE=30"),
-        at(2026, 3, 8, 2, 30),
-    )
-    .in_zone(zone());
+    let dates = |start| -> Vec<_> {
+        IcalRecurExpand::new(
+            rule("FREQ=YEARLY;BYMONTH=3;BYDAY=2SU;BYHOUR=2;BYMINUTE=30"),
+            start,
+        )
+        .in_zone(zone())
+        .collect()
+    };
 
-    assert_eq!(dates.next(), None);
+    assert_eq!(dates(at(2026, 3, 8, 2, 30)), [at(2026, 3, 8, 2, 30)]);
+    assert_eq!(dates(at(2026, 3, 1, 2, 30)), []);
 }
 
 #[test]
@@ -243,5 +249,67 @@ fn the_crossing_to_an_instant_is_named_once() {
         }
         .instant(local),
         Some(local.seconds() + 4 * 3600)
+    );
+}
+
+/// DTSTART is written, not generated, so it happens (RFC 5545 3.3.5), and it
+/// always counts as the first occurrence (3.3.10).
+#[test]
+fn a_start_in_a_gap_is_the_first_occurrence_counted() {
+    let dates: Vec<_> = IcalRecurExpand::new(rule("FREQ=DAILY;COUNT=3"), at(2026, 3, 8, 2, 30))
+        .in_zone(zone())
+        .collect();
+
+    assert_eq!(
+        dates,
+        [
+            at(2026, 3, 8, 2, 30),
+            at(2026, 3, 9, 2, 30),
+            at(2026, 3, 10, 2, 30),
+        ]
+    );
+}
+
+#[test]
+fn a_set_starting_in_a_gap_holds_the_count_its_rule_names() {
+    let ids = |count: usize| -> Vec<_> {
+        set(&format!(
+            "DTSTART;TZID=America/New_York:20260308T023000\r\n\
+             RRULE:FREQ=WEEKLY;COUNT={count}\r\n"
+        ))
+        .expand_in_zone(&zone())
+        .map(|occurrence| occurrence.id)
+        .collect()
+    };
+
+    assert_eq!(ids(1), [at(2026, 3, 8, 2, 30)]);
+    assert_eq!(
+        ids(3),
+        [
+            at(2026, 3, 8, 2, 30),
+            at(2026, 3, 15, 2, 30),
+            at(2026, 3, 22, 2, 30),
+        ]
+    );
+}
+
+/// The rule names two times in the gap: the start, which is written, and 02:45,
+/// which is generated and so neither happens nor counts.
+#[test]
+fn only_the_start_itself_is_kept_in_the_gap() {
+    let dates: Vec<_> = IcalRecurExpand::new(
+        rule("FREQ=DAILY;BYHOUR=2;BYMINUTE=30,45;COUNT=3"),
+        at(2026, 3, 8, 2, 30),
+    )
+    .in_zone(zone())
+    .collect();
+
+    assert_eq!(
+        dates,
+        [
+            at(2026, 3, 8, 2, 30),
+            at(2026, 3, 9, 2, 30),
+            at(2026, 3, 9, 2, 45),
+        ]
     );
 }

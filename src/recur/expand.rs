@@ -47,11 +47,15 @@
 //! before `COUNT` is spent. A rule bounded by `COUNT` therefore yields as many
 //! occurrences as it names, running further in time to do so.
 //!
+//! The start is the exception. A `DTSTART` is a written `DATE-TIME`, which
+//! happens in a gap too, read at the offset before it (3.3.5), and 3.3.10
+//! always counts it as the first occurrence: a rule naming it yields it.
+//!
 //! A rule whose every candidate falls in a gap, `FREQ=YEARLY;BYMONTH=3;
 //! BYDAY=2SU;BYHOUR=2;BYMINUTE=30` against the zone whose transition that is,
-//! yields nothing. The barren-period budget does not catch it, every period
-//! being full of candidates that die at emit time, so the year cap is the
-//! bound that ends the walk.
+//! yields nothing past its start. The barren-period budget does not catch it,
+//! every period being full of candidates that die at emit time, so the year
+//! cap is the bound that ends the walk.
 
 use alloc::{vec, vec::Vec};
 
@@ -192,7 +196,8 @@ impl IcalRecurExpand {
     /// RFC 5545 3.3.10 ignores a rule-generated instance at a nonexistent
     /// local time and forbids counting it, so the zone enters as a predicate
     /// on candidates and nothing more: occurrences stay civil, and stepping
-    /// stays total arithmetic on civil times.
+    /// stays total arithmetic on civil times. The start, written rather than
+    /// generated, is kept and counted wherever it falls.
     ///
     /// The zone is taken owned, so the iterator keeps no lifetime and stays
     /// the same type it was without one.
@@ -816,10 +821,11 @@ impl Iterator for IcalRecurExpand {
                 // NOTE: RFC 5545 3.3.10 ignores an instance at a nonexistent
                 // local time and forbids counting it, so a gap is skipped
                 // before either bound is consulted and before `emitted` rises.
-                if self
-                    .zone
-                    .as_mut()
-                    .is_some_and(|zone| zone.is_gap(candidate))
+                if candidate != self.start
+                    && self
+                        .zone
+                        .as_mut()
+                        .is_some_and(|zone| zone.is_gap(candidate))
                 {
                     continue;
                 }

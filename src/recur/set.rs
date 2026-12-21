@@ -321,7 +321,8 @@ impl IcalRecurSet {
     ///
     /// The filter sits on the rule streams alone. An `RDATE` does not generate
     /// an instance, it names one, so a date written into one is as deliberate
-    /// as a lone `DTSTART` and is kept whatever the zone says of it.
+    /// as a `DTSTART` and is kept whatever the zone says of it. A rule naming
+    /// that `DTSTART` counts it, in a gap or not.
     pub fn expand_in_zone(&self, zone: &IcalTz) -> IcalRecurSetExpand<'_> {
         self.walk(Some(zone))
     }

@@ -60,7 +60,7 @@ RFC 5545 answers a local time in a gap twice, by who wrote it, and the crossing 
 
 `IcalTzOffset::literal_offset` and `IcalTzOffset::literal_instant` SHALL read a written `DATE-TIME` (a `DTSTART`, an override's start, an `EXDATE`, a `RECURRENCE-ID`) by RFC 5545 3.3.5: the offset in force, the earlier of a fold's two, and in a gap the offset before it, so a written time always names an instant.
 
-`IcalTz::local` SHALL give the local time a zone's clock shows at an instant, the inverse of a resolution, which is never ambiguous.
+`IcalTz::local`, and `IcalTzTransitions::local` on transitions already held, SHALL give the local time a zone's clock shows at an instant, the inverse of a resolution, which is never ambiguous.
 
 #### Scenario: The three answers
 - GIVEN a resolution that is one offset, a gap, and a fold

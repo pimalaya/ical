@@ -24,7 +24,9 @@ use serde_json::{Map, Value, json};
 use crate::{
     component::{IcalComponent, IcalComponentKind, IcalComponentName},
     ical::Ical,
-    jscalendar::{IcalJscalendarVersion, export::temporal::utc, hatch::IcalHatch, patch},
+    jscalendar::{
+        IcalJscalendarVersion, clock::IcalClocks, export::temporal::utc, hatch::IcalHatch, patch,
+    },
     param::{IcalParam, IcalParamKind},
     prop::{IcalProp, IcalPropKind, IcalPropName},
     tz::IcalTz,
@@ -72,11 +74,12 @@ pub(crate) fn group(ical: &Ical<'_>, version: IcalJscalendarVersion) -> Value {
     }
 
     let zones = IcalTz::of_components(&ical.components);
+    let clocks = IcalClocks::new(&zones);
 
     let converted: Vec<Option<Entry>> = ical
         .components
         .iter()
-        .map(|component| entry_kind(component).map(|task| entry(component, task, version, &zones)))
+        .map(|component| entry_kind(component).map(|task| entry(component, task, version, &clocks)))
         .collect();
 
     // NOTE: An overriding component folds into the series it overrides, so its
@@ -266,11 +269,14 @@ fn calendar_prop(
 }
 
 /// One `VEVENT` or `VTODO` as an Event or Task object.
+///
+/// A `DUE` is told on the start's clock and a rule's `UNTIL` on the object's,
+/// which a `DUE` names when there is no start, so they convert in that order.
 fn entry(
     component: &IcalComponent<'_>,
     task: bool,
     version: IcalJscalendarVersion,
-    zones: &[IcalTz],
+    clocks: &IcalClocks<'_>,
 ) -> Entry {
     let mut builder = Builder {
         object: Map::new(),
@@ -296,7 +302,7 @@ fn entry(
         jsprops: Map::new(),
         version,
         organizer: None,
-        zones,
+        clocks,
         stamped: component
             .props
             .iter()
@@ -317,12 +323,12 @@ fn entry(
     // Participant it made.
     let rank = |prop: &IcalProp<'_>| match prop.name {
         IcalPropName::Kind(IcalPropKind::Organizer) if version == IcalJscalendarVersion::V2_0 => 0,
-        IcalPropName::Kind(IcalPropKind::DtEnd)
-        | IcalPropName::Kind(IcalPropKind::RRule | IcalPropKind::ExRule) => 2,
+        IcalPropName::Kind(IcalPropKind::DtEnd | IcalPropKind::Due) => 2,
+        IcalPropName::Kind(IcalPropKind::RRule | IcalPropKind::ExRule) => 3,
         _ => 1,
     };
 
-    for pass in 0..3 {
+    for pass in 0..4 {
         for prop in component.props.iter().filter(|prop| rank(prop) == pass) {
             builder.prop(prop);
         }
@@ -369,8 +375,8 @@ pub(super) struct Builder<'z> {
     /// Whether the component states a `DTSTAMP`, which then holds `updated`
     /// and leaves a `LAST-MODIFIED` to the escape hatch.
     stamped: bool,
-    /// The zones the calendar defines, which an `UNTIL` is told on.
-    zones: &'z [IcalTz],
+    /// The clocks the times are told on.
+    clocks: &'z IcalClocks<'z>,
 }
 
 /// The Participant a 2.0 `ORGANIZER` made.

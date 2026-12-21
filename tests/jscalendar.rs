@@ -10,7 +10,14 @@
 
 mod common;
 
-use ical::{ical::Ical, tree::cst::IcalCst};
+use ical::{
+    ical::Ical,
+    jscalendar::IcalJscalendarVersion,
+    recur::{IcalRecurDateTime, instant::IcalRecurTimeline},
+    tree::cst::IcalCst,
+    tz::IcalTz,
+};
+use proptest::prelude::*;
 use serde_json::{Value, json};
 
 /// A calendar's decoded model, from its wire bytes.
@@ -823,4 +830,292 @@ fn keeps_the_until_of_an_all_day_series_a_date() {
         "{back}"
     );
     assert_eq!(again(&group), group);
+}
+
+/// The Paris and New York zones as a calendar defines them.
+const ZONES: &str = "BEGIN:VTIMEZONE\r\nTZID:Paris\r\n\
+    BEGIN:STANDARD\r\nDTSTART:19961027T030000\r\n\
+    RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\n\
+    TZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n\
+    BEGIN:DAYLIGHT\r\nDTSTART:19810329T020000\r\n\
+    RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\n\
+    TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\n\
+    END:VTIMEZONE\r\n\
+    BEGIN:VTIMEZONE\r\nTZID:New York\r\n\
+    BEGIN:DAYLIGHT\r\nDTSTART:20070311T020000\r\n\
+    RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\r\n\
+    TZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nEND:DAYLIGHT\r\n\
+    BEGIN:STANDARD\r\nDTSTART:20071104T020000\r\n\
+    RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\n\
+    TZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\n\
+    END:VTIMEZONE\r\n";
+
+/// A calendar defining [`ZONES`] and holding one component of `UID:15`.
+fn zoned(kind: &str, props: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{ZONES}\
+         BEGIN:{kind}\r\nUID:15\r\n{props}END:{kind}\r\nEND:VCALENDAR\r\n"
+    )
+}
+
+/// The start, the end, and the length between the two instants: Paris to New
+/// York and back, on either side of a change of one of the two clocks, and to
+/// and from UTC.
+#[test]
+fn measures_an_end_told_on_another_clock_and_tells_it_back() {
+    let cases = [
+        (
+            "DTSTART;TZID=Paris:20260401T093000",
+            "DTEND;TZID=New York:20260401T153000",
+            "PT12H",
+        ),
+        (
+            "DTSTART;TZID=New York:20260401T200000",
+            "DTEND;TZID=Paris:20260402T093000",
+            "PT7H30M",
+        ),
+        (
+            "DTSTART;TZID=Paris:20260328T220000",
+            "DTEND;TZID=New York:20260329T020000",
+            "PT9H",
+        ),
+        (
+            "DTSTART;TZID=Paris:20260327T120000",
+            "DTEND;TZID=New York:20260329T063000",
+            "P2DT30M",
+        ),
+        (
+            "DTSTART;TZID=Paris:20260401T093000",
+            "DTEND:20260401T093000Z",
+            "PT2H",
+        ),
+        (
+            "DTSTART:20260401T093000Z",
+            "DTEND;TZID=Paris:20260401T123000",
+            "PT1H",
+        ),
+    ];
+
+    for (start, end, span) in cases {
+        let group = group(&zoned("VEVENT", &format!("{start}\r\n{end}\r\n")));
+        assert_eq!(entry(&group, "duration"), json!(span), "{start} {end}");
+
+        let back = back(&group);
+        assert!(back.contains(&format!("{start}\r\n")), "{start}: {back}");
+        assert!(back.contains(&format!("{end}\r\n")), "{end}: {back}");
+        assert_eq!(again(&group), group);
+    }
+}
+
+/// RFC 8984 1.4.6 adds days on the clock and hours on the timeline, so a night
+/// the clock changes in is an hour shorter or longer, a day over it is still a
+/// day, and one an hour short of its end is all hours.
+#[test]
+fn measures_a_change_of_clock_between_a_start_and_its_end() {
+    let cases = [
+        ("20260328T220000", "20260329T080000", "PT9H"),
+        ("20261024T220000", "20261025T080000", "PT11H"),
+        ("20260328T220000", "20260329T220000", "P1D"),
+        ("20260328T220000", "20260330T080000", "P1DT10H"),
+        ("20261024T120000", "20261025T113000", "PT24H30M"),
+        ("20260329T023000", "20260329T040000", "PT30M"),
+    ];
+
+    for (start, end, span) in cases {
+        let props = format!("DTSTART;TZID=Paris:{start}\r\nDTEND;TZID=Paris:{end}\r\n");
+        let group = group(&zoned("VEVENT", &props));
+        assert_eq!(entry(&group, "duration"), json!(span), "{start} {end}");
+
+        let back = back(&group);
+        assert!(
+            back.contains(&format!("DTEND;TZID=Paris:{end}\r\n")),
+            "{end}: {back}"
+        );
+        assert_eq!(again(&group), group);
+    }
+}
+
+#[test]
+fn keeps_an_end_no_zone_places_whole() {
+    let props = "DTSTART;TZID=Paris:20260401T093000\r\nDTEND;TZID=Nowhere:20260401T153000\r\n";
+    let group = group(&zoned("VEVENT", props));
+
+    assert_eq!(entry(&group, "duration"), Value::Null);
+    assert_eq!(
+        entry(&group, "iCalendar")["properties"],
+        json!([["dtend", {"tzid": "Nowhere"}, "date-time", "2026-04-01T15:30:00"]])
+    );
+    assert!(back(&group).contains("DTEND;TZID=Nowhere:20260401T153000\r\n"));
+    assert_eq!(again(&group), group);
+}
+
+#[test]
+fn keeps_the_end_of_an_override_told_on_another_clock() {
+    let ics = zoned(
+        "VEVENT",
+        "DTSTART;TZID=Paris:20260401T093000\r\n\
+         DTEND;TZID=Paris:20260401T103000\r\n\
+         RRULE:FREQ=DAILY;COUNT=3\r\n\
+         END:VEVENT\r\nBEGIN:VEVENT\r\nUID:15\r\n\
+         RECURRENCE-ID;TZID=Paris:20260402T093000\r\n\
+         DTSTART;TZID=Paris:20260402T093000\r\n\
+         DTEND;TZID=New York:20260402T153000\r\n",
+    );
+    let group = group(&ics);
+
+    assert_eq!(
+        entry(&group, "recurrenceOverrides")["2026-04-02T09:30:00"]["duration"],
+        json!("PT12H")
+    );
+
+    let back = back(&group);
+    assert!(
+        back.contains("DTEND;TZID=Paris:20260401T103000\r\n"),
+        "{back}"
+    );
+    assert!(
+        back.contains("DTEND;TZID=New York:20260402T153000\r\n"),
+        "{back}"
+    );
+    assert_eq!(again(&group), group);
+}
+
+/// The DUE comes first, since iCalendar does not order the two.
+#[test]
+fn tells_a_due_on_another_clock_on_the_start_s() {
+    let group = group(&zoned(
+        "VTODO",
+        "DUE;TZID=New York:20260401T153000\r\nDTSTART;TZID=Paris:20260401T093000\r\n",
+    ));
+
+    assert_eq!(entry(&group, "timeZone"), json!("Paris"));
+    assert_eq!(entry(&group, "due"), json!("2026-04-01T21:30:00"));
+
+    let back = back(&group);
+    assert!(
+        back.contains("DUE;TZID=New York:20260401T153000\r\n"),
+        "{back}"
+    );
+    assert_eq!(again(&group), group);
+}
+
+#[cfg(feature = "tzdb")]
+#[test]
+fn measures_an_end_on_zones_only_the_database_knows() {
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:15\r\n\
+               DTSTART;TZID=Europe/Paris:20260401T093000\r\n\
+               DTEND;TZID=America/New_York:20260401T153000\r\n\
+               END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let group = group(ics);
+
+    assert_eq!(entry(&group, "duration"), json!("PT12H"));
+
+    let lone = back(&group["entries"][0]);
+    assert!(
+        lone.contains("DTEND;TZID=America/New_York:20260401T153000\r\n"),
+        "{lone}"
+    );
+    assert_eq!(again(&group), group);
+}
+
+#[test]
+fn keeps_a_duration_no_calendar_reaches_the_end_of() {
+    for span in ["P9223372036854775807S", "P106751991167300D", "P4000000D"] {
+        let event = json!({
+            "@type": "Event",
+            "uid": "16",
+            "start": "2026-04-01T09:30:00",
+            "duration": span,
+            "iCalendar": {
+                "@type": "ICalComponent",
+                "name": "vevent",
+                "convertedProperties": {
+                    "duration": {"@type": "ICalProperty", "name": "dtend"},
+                },
+            },
+        });
+
+        assert!(back(&event).contains(&format!("DURATION:{span}\r\n")));
+    }
+}
+
+/// A rule is text off the wire, so its last two bytes may stand in the middle
+/// of a character.
+#[test]
+fn converts_a_byday_that_is_not_ascii() {
+    for day in ["€", "𝄞", "SU€", "-1€", "1FR€", "é"] {
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:17\r\n\
+             DTSTART:20260401T093000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,{day}\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let group = group(&ics);
+
+        assert_eq!(
+            entry(&group, "recurrenceRules")[0]["byDay"][0]["day"],
+            json!("mo")
+        );
+        assert_eq!(again(&group), group, "{day}");
+    }
+}
+
+/// The instants the event of `UID:15` runs between, on the calendar's zones.
+fn runs(ical: &Ical<'_>) -> (i64, i64) {
+    let zones = IcalTz::of_components(&ical.components);
+    let instant = IcalRecurTimeline::of_uid(&ical.components, "15", &zones)
+        .expand(i64::MIN / 4, i64::MAX / 4)
+        .next()
+        .expect("an occurrence");
+
+    (instant.start, instant.end)
+}
+
+/// A time of 2026 within two days of a change of clock, in Paris or New York,
+/// to the quarter of an hour.
+fn near_a_change() -> impl Strategy<Value = IcalRecurDateTime> {
+    let changes = [(3, 8), (3, 29), (10, 25), (11, 1)];
+
+    (0..changes.len(), -192i64..192).prop_map(move |(change, quarters)| {
+        let (month, day) = changes[change];
+        let at = IcalRecurDateTime::date(2026, month, day).seconds();
+        IcalRecurDateTime::from_seconds(at + quarters * 900)
+    })
+}
+
+/// A date property at a local time of one of three clocks.
+fn written(name: &str, at: IcalRecurDateTime, clock: usize) -> String {
+    let at = format!(
+        "{:04}{:02}{:02}T{:02}{:02}00",
+        at.year, at.month, at.day, at.hour, at.minute
+    );
+
+    match clock {
+        0 => format!("{name};TZID=Paris:{at}\r\n"),
+        1 => format!("{name};TZID=New York:{at}\r\n"),
+        _ => format!("{name}:{at}Z\r\n"),
+    }
+}
+
+proptest! {
+    /// Whatever the clocks and the changes between, an event runs between the
+    /// same instants once converted and back, in either version, and a second
+    /// conversion changes nothing.
+    #[test]
+    fn an_event_keeps_its_instants(
+        start in near_a_change(),
+        hours in 0i64..80,
+        clocks in (0usize..3, 0usize..3),
+    ) {
+        let end = IcalRecurDateTime::from_seconds(start.seconds() + hours * 1800);
+        let props = written("DTSTART", start, clocks.0) + &written("DTEND", end, clocks.1);
+        let ical = decode(&zoned("VEVENT", &props));
+
+        for version in [IcalJscalendarVersion::V1_0, IcalJscalendarVersion::V2_0] {
+            let group = ical.to_jscalendar_as(version);
+            let back = Ical::from_jscalendar(&group).expect("a calendar");
+
+            prop_assert_eq!(runs(&back), runs(&ical), "{}\n{}", props, group);
+            prop_assert_eq!(back.to_jscalendar_as(version), group);
+        }
+    }
 }

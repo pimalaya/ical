@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Added `IcalTzTransitions::local`, the local time a zone shows at an instant, on the transitions it already holds.
+
+### Changed
+
+- Changed the JSCalendar 2.0 conversion to write and read `endTimeZone`, for an event ending in another zone than it starts in.
+- Changed the JSCalendar conversion to keep a `DTEND` whole in the escape hatch, with no `duration`, when it is told on another zone than its start and nothing defines one of the two: its length was read off the digits before. Behind the `tzdb` feature the database defines every IANA and Windows name.
+
+### Fixed
+
+- Fixed the length of an event ending in another zone than it starts in, converting to JSCalendar: 09:30 in Paris to 15:30 in New York read `PT6H`, and came back ending in Paris. It is the time between the two instants, and the `DTEND` comes back in its own zone.
+- Fixed the length of an event a change of clock falls in, converting to JSCalendar and back: hours count on the timeline and days on the clock, as RFC 8984 1.4.6 adds them.
+- Fixed a `DUE` in another zone than its `DTSTART` keeping its digits in the start's zone, converting to JSCalendar.
+- Fixed a panic converting an `RRULE` whose `BYDAY` ends on a character that is not ASCII to JSCalendar.
+- Fixed an overflow reading a JSCalendar `duration` that ends past the last date there is, kept as a `DURATION`, and one walking an `RDATE` period as long.
+- Fixed a series starting in the gap of a change of clock holding one date more than its `COUNT`: its start, always the first occurrence, is counted. `IcalRecurExpand::in_zone` yields a start the rule names, in a gap or not.
+
 ## [0.7.3] - 2026-11-20
 
 ### Added

@@ -105,6 +105,8 @@ The recurrence set SHALL be produced by a lazy merge of sorted streams, material
 
 Every occurrence SHALL carry both the identity the rules place it at, which is what a `RECURRENCE-ID` names and an `EXDATE` removes, and the start it actually happens at. A `RECURRENCE-ID` override SHALL replace the instance it names, and an override naming an instance no rule generates SHALL still be an instance. With `RANGE=THISANDFUTURE` an override SHALL also shift every later instance by the offset it applies to its own start.
 
+RFC 5545 3.8.4.4 does not say what an override naming no generated instance is. It stands because RFC 5546 sends an attendee of one date that component alone, and because a rule that moved leaves behind dates somebody edited: showing one is seen and undone, hiding one loses it. It takes no `COUNT` slot, and an `EXDATE` on its identity removes it.
+
 Occurrences come out in the chronological order of their identity, which is what keeps the walk lazy. An override that moves an instance is emitted in the place of the instance it replaces, so its start may fall out of order.
 
 #### Scenario: A single moved instance
@@ -261,7 +263,14 @@ A rule-generated instance whose local time does not exist in the zone the compon
 
 The rule SHALL apply to instances a rule generated. A date named by an `RDATE` SHALL be kept, the specification's clause being about what rules generate rather than about every date-time in a gap.
 
+The start of an expansion SHALL be kept and counted when the rule names it, wherever it falls: a `DTSTART` is a written `DATE-TIME`, which happens in a gap too, read at the offset before it (3.3.5), and 3.3.10 always counts it as the first occurrence.
+
 An expansion given no zone SHALL behave as it did before, since a validity it cannot check is one it does not apply.
+
+#### Scenario: A series starting in a gap
+- GIVEN `DTSTART;TZID=Europe/Paris:20260329T023000`, a time the clock jumps over, and `RRULE:FREQ=DAILY;COUNT=3`
+- WHEN the series is walked
+- THEN it yields three occurrences, the first at 01:30Z, which the clock shows as 03:30, and the next two at 02:30 on 30 and 31 March
 
 #### Scenario: A COUNT slot a gap does not consume
 - GIVEN a daily rule at a local time the clock jumps over, bounded by `COUNT=5`

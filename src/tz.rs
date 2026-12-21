@@ -239,15 +239,26 @@ impl IcalTzTransitions {
     /// The offset in force at a civil local time, or the gap or fold it is in,
     /// exactly as [`IcalTz::resolve`] answers it.
     pub fn resolve(&mut self, local: IcalRecurDateTime) -> IcalTzOffset {
-        if self.through.is_none_or(|through| local.year > through) {
-            let through = local.year.saturating_add(self.span);
+        self.reach(local.year);
+        IcalTz::offset(&self.transitions, local)
+    }
+
+    /// The local time the zone's clock shows at an instant, in seconds since
+    /// the Unix epoch, exactly as [`IcalTz::local`] answers it.
+    pub fn local(&mut self, instant: i64) -> IcalRecurDateTime {
+        self.reach(IcalTz::year_past(instant));
+        IcalTz::shown(&self.transitions, instant)
+    }
+
+    /// Hold the transitions through a year, and past it when they are not yet.
+    fn reach(&mut self, year: i32) {
+        if self.through.is_none_or(|through| year > through) {
+            let through = year.saturating_add(self.span);
 
             self.transitions = self.zone.transitions(through);
             self.through = Some(through);
             self.span = self.span.saturating_mul(2);
         }
-
-        IcalTz::offset(&self.transitions, local)
     }
 
     /// Whether a civil local time is one the zone jumps over.
@@ -472,11 +483,20 @@ impl IcalTz {
     /// the Unix epoch: the inverse of a resolution, and never ambiguous, since
     /// every instant has exactly one offset in force.
     pub fn local(&self, instant: i64) -> IcalRecurDateTime {
-        // NOTE: A local time is less than a day from its instant, so the
-        // transitions through the next year hold the one in force.
-        let year = IcalRecurDateTime::from_seconds(instant).year;
-        let transitions = self.transitions(year.saturating_add(1));
+        Self::shown(&self.transitions(Self::year_past(instant)), instant)
+    }
 
+    /// The year whose transitions hold the one in force at an instant: the
+    /// next, a local time being less than a day from its instant.
+    fn year_past(instant: i64) -> i32 {
+        IcalRecurDateTime::from_seconds(instant)
+            .year
+            .saturating_add(1)
+    }
+
+    /// The local time a materialised transition list shows at an instant, the
+    /// one answer both [`local`](Self::local) and [`IcalTzTransitions`] give.
+    fn shown(transitions: &[IcalTzTransition], instant: i64) -> IcalRecurDateTime {
         let index = transitions.partition_point(|transition| {
             transition.local.seconds() - i64::from(transition.from) <= instant
         });

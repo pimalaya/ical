@@ -19,14 +19,13 @@ use serde_json::Value;
 use crate::{
     jcal::datetime::datetime_from_json,
     jscalendar::{
+        clock::{self, IcalClocks, crosses},
         hatch::IcalConverted,
         import::{RULE_ORDER, scalar, text_prop},
-        until_zone,
     },
-    param::IcalParam,
+    param::{IcalParam, IcalParamKind},
     prop::{IcalProp, IcalPropKind},
     recur::IcalRecurDateTime,
-    tz::IcalTz,
     value::{
         IcalValue,
         datetime::{IcalDate, IcalDateTime},
@@ -104,16 +103,92 @@ pub(super) fn occurrence(
     temporal(record, id, zone, date_only)
 }
 
-/// The date-time a start and a duration end at, in the JSCalendar spelling.
-pub(super) fn ends(start: &str, span: &str) -> Option<String> {
-    let start = IcalRecurDateTime::parse(&basic(start)).ok()?;
-    let end =
-        IcalRecurDateTime::from_seconds(start.seconds() + IcalDuration::from(span).seconds()?);
+/// A task's `DUE`, told back on the clock its record names when that is not
+/// the object's.
+pub(super) fn due(
+    mut record: IcalConverted<'_>,
+    text: &str,
+    zone: Option<&str>,
+    date_only: bool,
+    clocks: &IcalClocks<'_>,
+) -> IcalProp<'static> {
+    let due_zone = recorded_zone(&mut record);
+    let due_zone = due_zone
+        .as_deref()
+        .filter(|_| !date_only && crosses(zone, due_zone.as_deref()));
 
-    Some(format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        end.year, end.month, end.day, end.hour, end.minute, end.second
-    ))
+    let told = due_zone.and_then(|_| {
+        let due = IcalRecurDateTime::parse(&basic(text)).ok()?;
+        clocks.local(due_zone, clocks.instant(zone, due)?)
+    });
+
+    match told {
+        Some(told) => temporal(record, &clock::text(told), due_zone, false),
+        None => temporal(record, text, zone, date_only),
+    }
+}
+
+/// How an object ends: at a `DTEND` when its duration was one or its end is
+/// told on a clock of its own, else for its `DURATION`. Also whether its
+/// `endTimeZone`, the second of `zones` beside its `timeZone`, was told.
+///
+/// The clock of an end is that member or the one the record names. An end no
+/// calendar reaches stays a `DURATION`.
+pub(super) fn end(
+    mut record: IcalConverted<'_>,
+    start: Option<&str>,
+    span: &str,
+    zones: (Option<&str>, Option<&str>),
+    date_only: bool,
+    clocks: &IcalClocks<'_>,
+) -> (IcalProp<'static>, bool) {
+    let recorded = recorded_zone(&mut record);
+    let (zone, named) = zones;
+    let named = named.filter(|_| !date_only && crosses(zone, named));
+    let recorded = recorded
+        .as_deref()
+        .filter(|_| !date_only && crosses(zone, recorded.as_deref()));
+
+    let was_end = record.name.eq_ignore_ascii_case("DTEND");
+    let start = start.and_then(|start| IcalRecurDateTime::parse(&basic(start)).ok());
+
+    let ends = |end_zone: Option<&str>| {
+        let zone = zone.filter(|_| !date_only);
+        let end = clocks.end(start?, zone, &IcalDuration::from(span), end_zone)?;
+        Some(clock::text(end))
+    };
+
+    if let Some(end_zone) = named.or(recorded.filter(|_| was_end))
+        && let Some(end) = ends(Some(end_zone))
+    {
+        record.name = Cow::Borrowed("DTEND");
+        return (
+            temporal(record, &end, Some(end_zone), false),
+            named.is_some(),
+        );
+    }
+
+    if was_end && let Some(end) = ends(zone.filter(|_| !date_only)) {
+        return (temporal(record, &end, zone, date_only), false);
+    }
+
+    if was_end {
+        record.name = Cow::Borrowed("DURATION");
+        record.value_type = None;
+    }
+
+    (text_prop(record, span.to_owned()), false)
+}
+
+/// The zone a record names, taken off it: the property is written with the
+/// zone it ends up told on.
+fn recorded_zone(record: &mut IcalConverted<'_>) -> Option<String> {
+    let index = record
+        .params
+        .iter()
+        .position(|param| param.kind() == Some(IcalParamKind::TzId))?;
+
+    Some(record.params.remove(index).scalar().into_owned())
 }
 
 /// A JSCalendar date-time back in the iCalendar basic spelling.
@@ -125,13 +200,13 @@ pub(super) fn basic(text: &str) -> String {
 ///
 /// Its `UNTIL` takes the value type of the start (RFC 5545 3.3.10): a date
 /// for an object shown without a time, else a date-time, in UTC when the
-/// object is zoned and `zones` or the database defines the zone, else on
+/// object is zoned and something defines the zone, else on
 /// the object's own clock.
 pub(super) fn rule_from_json(
     rule: &Value,
     zone: Option<&str>,
     date_only: bool,
-    zones: &[IcalTz],
+    clocks: &IcalClocks<'_>,
 ) -> String {
     let Some(object) = rule.as_object() else {
         return rule.as_str().unwrap_or_default().to_owned();
@@ -156,7 +231,7 @@ pub(super) fn rule_from_json(
                         .to_owned(),
                     None => basic,
                     Some("Etc/UTC") => format!("{basic}Z"),
-                    Some(id) => utc_text(zones, id, &basic).unwrap_or(basic),
+                    zone => utc_text(clocks, zone, &basic).unwrap_or(basic),
                 }
             }
             ("BYDAY", Value::Array(days)) => days.iter().map(weekday).collect::<Vec<_>>().join(","),
@@ -210,20 +285,16 @@ pub(super) fn weekday(day: &Value) -> String {
     }
 }
 
-/// A local date-time on the zone `tzid` names as the UTC date-time at the
+/// A local date-time on the clock `zone` names as the UTC date-time at the
 /// same instant, read as RFC 5545 3.3.5 reads a written one; `None` for a
-/// date or a zone neither `zones` nor the database defines.
-fn utc_text(zones: &[IcalTz], tzid: &str, local: &str) -> Option<String> {
+/// date or a clock nothing defines.
+fn utc_text(clocks: &IcalClocks<'_>, zone: Option<&str>, local: &str) -> Option<String> {
     if !local.contains(['T', 't']) {
         return None;
     }
 
-    let local = IcalRecurDateTime::parse(local).ok()?;
-    let zone = until_zone(zones, tzid, local.year)?;
-    let at = IcalRecurDateTime::from_seconds(zone.resolve(local).literal_instant(local));
+    let instant = clocks.instant(zone, IcalRecurDateTime::parse(local).ok()?)?;
+    let utc = clocks.local(None, instant)?;
 
-    Some(format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-        at.year, at.month, at.day, at.hour, at.minute, at.second
-    ))
+    Some(basic(&format!("{}Z", clock::text(utc))))
 }

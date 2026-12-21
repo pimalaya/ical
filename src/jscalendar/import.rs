@@ -29,12 +29,13 @@ use crate::{
     component::{IcalComponent, IcalComponentKind, IcalComponentName},
     ical::Ical,
     jscalendar::{
+        clock::IcalClocks,
         hatch::{IcalConverted, converted, hatch_of, kept_components, kept_props},
         import::{
             alert::alarm,
             participant::participant,
             place::{conference, link, location},
-            temporal::{basic, ends, occurrence, rule_from_json, temporal},
+            temporal::{basic, due, end, occurrence, rule_from_json, temporal},
         },
         patch,
     },
@@ -148,6 +149,7 @@ pub(crate) fn ical(group: &Map<String, Value>) -> Ical<'static> {
         .map(IcalComponent::into_owned)
         .collect();
     let zones = IcalTz::of_components(&kept);
+    let clocks = IcalClocks::new(&zones);
 
     let mut components: Vec<IcalComponent<'_>> = Vec::new();
     let mut method = None;
@@ -159,7 +161,7 @@ pub(crate) fn ical(group: &Map<String, Value>) -> Ical<'static> {
             method = object.get("method").and_then(Value::as_str);
         }
 
-        components.extend(entry(object, v2, &zones));
+        components.extend(entry(object, v2, &clocks));
     }
 
     // NOTE: A 2.0 Group has no method; the entries' is the calendar's
@@ -196,7 +198,7 @@ pub(crate) fn of_entry(object: &Value) -> Ical<'static> {
     Ical {
         version: IcalVersion::V2_0,
         props,
-        components: entry(object, v2, &[]),
+        components: entry(object, v2, &IcalClocks::new(&[])),
     }
 }
 
@@ -233,7 +235,7 @@ fn is_v2(object: &Value, group: bool) -> bool {
 /// A series carrying overrides comes back as several components: the series
 /// itself, then one overriding component per patch, which is how iCalendar
 /// states what JSCalendar folds into one object (draft 2.1.2).
-fn entry(entry: &Value, v2: bool, zones: &[IcalTz]) -> Vec<IcalComponent<'static>> {
+fn entry(entry: &Value, v2: bool, clocks: &IcalClocks<'_>) -> Vec<IcalComponent<'static>> {
     let Some(object) = entry.as_object() else {
         return Vec::new();
     };
@@ -255,7 +257,7 @@ fn entry(entry: &Value, v2: bool, zones: &[IcalTz]) -> Vec<IcalComponent<'static
 
     let zone = series.get("timeZone").and_then(Value::as_str);
     let date_only = all_day(&series);
-    let mut components = vec![component(&series, name, task, v2, zones)];
+    let mut components = vec![component(&series, name, task, v2, clocks)];
 
     for (id, over) in &overrides {
         let Some(patch) = over.as_object() else {
@@ -284,7 +286,7 @@ fn entry(entry: &Value, v2: bool, zones: &[IcalTz]) -> Vec<IcalComponent<'static
         instance.remove("recurrenceRules");
         instance.remove("excludedRecurrenceRules");
 
-        let mut overriding = component(&instance, name, task, v2, zones);
+        let mut overriding = component(&instance, name, task, v2, clocks);
         overriding
             .props
             .push(occurrence(IcalPropKind::RecurrenceId, id, zone, date_only));
@@ -295,13 +297,14 @@ fn entry(entry: &Value, v2: bool, zones: &[IcalTz]) -> Vec<IcalComponent<'static
 }
 
 /// The members an Event or Task holds itself.
-const ENTRY_MEMBERS: [&str; 15] = [
+const ENTRY_MEMBERS: [&str; 16] = [
     "@type",
     "version",
     "organizerCalendarAddress",
     "iCalendar",
     "duration",
     "timeZone",
+    "endTimeZone",
     "recurrenceIdTimeZone",
     "showWithoutTime",
     "descriptionContentType",
@@ -320,7 +323,7 @@ fn component(
     name: IcalComponentKind,
     task: bool,
     v2: bool,
-    zones: &[IcalTz],
+    clocks: &IcalClocks<'_>,
 ) -> IcalComponent<'static> {
     let hatch = hatch_of(object);
     let component = match task {
@@ -329,9 +332,11 @@ fn component(
     };
 
     let zone = object.get("timeZone").and_then(Value::as_str);
+    let end_zone = object.get("endTimeZone").and_then(Value::as_str);
     let mut props: Vec<IcalProp<'static>> = Vec::new();
     let mut components: Vec<IcalComponent<'static>> = Vec::new();
     let mut organizer = false;
+    let mut end_placed = false;
 
     // NOTE: A 2.0 organizer is an address, and its Participant the first owner
     // of that address (bis draft 3.4.4, conversion draft 3.6).
@@ -423,10 +428,13 @@ fn component(
                 prop.value = IcalValue::Integer(IcalInteger(Cow::Owned(number.to_string())));
                 props.push(prop);
             }
-            ("start" | "due" | "recurrenceId", Value::String(text)) => {
+            ("due", Value::String(text)) => {
+                let record = record(IcalPropKind::Due);
+                props.push(due(record, text, zone, all_day(object), clocks));
+            }
+            ("start" | "recurrenceId", Value::String(text)) => {
                 let kind = match member.as_str() {
                     "start" => IcalPropKind::DtStart,
-                    "due" => IcalPropKind::Due,
                     _ => IcalPropKind::RecurrenceId,
                 };
 
@@ -446,7 +454,7 @@ fn component(
                 for rule in rules {
                     let mut prop = text_prop(
                         record(kind),
-                        rule_from_json(rule, zone, all_day(object), zones),
+                        rule_from_json(rule, zone, all_day(object), clocks),
                     );
                     prop.value = IcalValue::Recur(IcalRecur(match &prop.value {
                         IcalValue::Text(text) => text.0.clone(),
@@ -458,7 +466,7 @@ fn component(
             ("recurrenceRule", Value::Object(_)) => {
                 let mut prop = text_prop(
                     named(hatch, component, member, IcalPropKind::RRule),
-                    rule_from_json(value, zone, all_day(object), zones),
+                    rule_from_json(value, zone, all_day(object), clocks),
                 );
                 prop.value = IcalValue::Recur(IcalRecur(match &prop.value {
                     IcalValue::Text(text) => text.0.clone(),
@@ -517,15 +525,21 @@ fn component(
             .or_else(|| object.get("due"))
             .and_then(Value::as_str);
 
-        // NOTE: A duration that was a DTEND has to become one again, and an end
-        // is a start plus a span rather than the span itself.
-        match (record.name.eq_ignore_ascii_case("DTEND"), start) {
-            (true, Some(start)) => match ends(start, span) {
-                Some(end) => props.push(temporal(record, &end, zone, all_day(object))),
-                None => props.push(text_prop(record, span.to_owned())),
-            },
-            _ => props.push(text_prop(record, span.to_owned())),
-        }
+        let (prop, placed) = end(
+            record,
+            start,
+            span,
+            (zone, end_zone.filter(|_| !task)),
+            all_day(object),
+            clocks,
+        );
+
+        props.push(prop);
+        end_placed = placed;
+    }
+
+    if let Some(end_zone) = object.get("endTimeZone").filter(|_| !end_placed) {
+        props.push(jsprop("endTimeZone", end_zone));
     }
 
     if let Some(keywords) = object.get("keywords").and_then(Value::as_object) {

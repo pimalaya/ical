@@ -580,3 +580,75 @@ fn converts_the_whole_corpus_to_a_stable_two_point_zero_group() {
 
     assert_eq!(converted, 186);
 }
+
+/// An event leaving Paris and ending in New York, each clock named as the
+/// calendar defines it.
+const FLIGHT: &str = "BEGIN:VCALENDAR\r\n\
+    VERSION:2.0\r\n\
+    BEGIN:VTIMEZONE\r\n\
+    TZID:Paris\r\n\
+    BEGIN:DAYLIGHT\r\n\
+    DTSTART:20260329T020000\r\n\
+    TZOFFSETFROM:+0100\r\n\
+    TZOFFSETTO:+0200\r\n\
+    END:DAYLIGHT\r\n\
+    END:VTIMEZONE\r\n\
+    BEGIN:VTIMEZONE\r\n\
+    TZID:New York\r\n\
+    BEGIN:DAYLIGHT\r\n\
+    DTSTART:20260308T020000\r\n\
+    TZOFFSETFROM:-0500\r\n\
+    TZOFFSETTO:-0400\r\n\
+    END:DAYLIGHT\r\n\
+    END:VTIMEZONE\r\n\
+    BEGIN:VEVENT\r\n\
+    UID:flight\r\n\
+    DTSTART;TZID=Paris:20260401T093000\r\n\
+    DTEND;TZID=New York:20260401T153000\r\n\
+    END:VEVENT\r\n\
+    END:VCALENDAR\r\n";
+
+#[test]
+fn names_the_zone_an_event_ends_in() {
+    let group = group(FLIGHT);
+    let event = &group["entries"][0];
+
+    assert_eq!(event["duration"], json!("PT12H"));
+    assert_eq!(event["timeZone"], json!("Paris"));
+    assert_eq!(event["endTimeZone"], json!("New York"));
+    assert_eq!(lines(&read(&group)), lines(FLIGHT));
+    assert_eq!(
+        decode(&read(&group)).to_jscalendar_as(IcalJscalendarVersion::V2_0),
+        group
+    );
+}
+
+/// With nowhere to place the end, the member still survives.
+#[cfg(feature = "tzdb")]
+#[test]
+fn reads_the_zone_an_event_ends_in() {
+    let mut event = json!({
+        "@type": "Event",
+        "uid": "flight",
+        "start": "2026-04-01T09:30:00",
+        "timeZone": "Europe/Paris",
+        "endTimeZone": "America/New_York",
+        "duration": "PT12H",
+    });
+    let back = read(&event);
+
+    assert!(
+        back.contains("DTEND;TZID=America/New_York:20260401T153000\r\n"),
+        "{back}"
+    );
+    assert!(!back.contains("JSPROP"), "{back}");
+
+    event["endTimeZone"] = json!("Nowhere");
+    let back = read(&event);
+
+    assert!(back.contains("DURATION:PT12H\r\n"), "{back}");
+    assert!(
+        back.contains("JSPROP;JSPTR=endTimeZone:\"Nowhere\"\r\n"),
+        "{back}"
+    );
+}

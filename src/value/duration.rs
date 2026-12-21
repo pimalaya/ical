@@ -128,13 +128,21 @@ impl IcalDuration<'_> {
     /// `P7D` and `P1W` are the same length and only one of them survives a
     /// round trip through a number.
     pub fn from_seconds(seconds: i64) -> IcalDuration<'static> {
-        let sign = match seconds < 0 {
+        Self::from_nominal(seconds / 86_400, seconds % 86_400)
+    }
+
+    /// Nominal days and exact seconds as a duration, the inverse of
+    /// [`nominal`](Self::nominal), the two of one sign.
+    ///
+    /// A day's worth of seconds stays in hours, `PT24H` being no `P1D` where
+    /// the clock changes.
+    pub(crate) fn from_nominal(days: i64, seconds: i64) -> IcalDuration<'static> {
+        let sign = match days < 0 || seconds < 0 {
             true => "-",
             false => "",
         };
 
-        let seconds = seconds.unsigned_abs();
-        let (days, rest) = (seconds / 86_400, seconds % 86_400);
+        let (days, rest) = (days.unsigned_abs(), seconds.unsigned_abs());
         let (hours, rest) = (rest / 3_600, rest % 3_600);
         let (minutes, seconds) = (rest / 60, rest % 60);
 

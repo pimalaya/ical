@@ -72,13 +72,43 @@ An `RDATE` is an override with an empty patch and an `EXDATE` one whose patch sa
 - WHEN it is converted
 - THEN it is an entry of its own, stating its `recurrenceId`
 
+### Requirement: An end is measured on its own clock
+
+A `DTEND` SHALL convert to the length between the instants the start and the end name, each read as a written time (RFC 5545 3.3.5) on its own clock, and a duration that was a `DTEND` SHALL be added back the same way: its days on the start's clock, its hours, minutes and seconds on the timeline (RFC 8984 1.4.6). A clock is UTC, the `VTIMEZONE` the calendar defines or, behind the `tzdb` feature, the zone the database knows, as an `UNTIL` is told; two dates, and two times on one clock nothing defines, are apart by what they say.
+
+The zone of an end told on another clock than its start's SHALL be carried: as `endTimeZone` in 2.0, and in RFC 8984, which has no member for it, as the `tzid` of the escape hatch's record of the `duration`, `Etc/UTC` for a UTC end. The end SHALL come back on that clock. An `endTimeZone` nothing defines, or beside no `duration` or `timeZone`, SHALL ride a `JSPROP`.
+
+A `DTEND` whose length nobody can measure, one of its two clocks being defined by nothing, SHALL stay whole in the escape hatch rather than state a length read off the digits.
+
+A `DUE` on another clock than its `DTSTART` SHALL be told on the start's, the object's `timeZone`, and its own zone carried in the record. One falling in a fold's second pass there reads back as the first, as an `UNTIL` does.
+
+A length that ends past year 9999 SHALL be kept as a `DURATION`.
+
+#### Scenario: An end in another zone
+
+- GIVEN `DTSTART;TZID=Europe/Paris:20260401T093000` and `DTEND;TZID=America/New_York:20260401T153000`, both zones defined
+- WHEN the event is converted and back
+- THEN it states `PT12H`, and the two lines come back as written
+
+#### Scenario: A night the clock changes in
+
+- GIVEN `DTSTART;TZID=Europe/Paris:20260328T220000` and `DTEND;TZID=Europe/Paris:20260329T080000`
+- WHEN the event is converted
+- THEN it states `PT9H`, and an end at 22:00 on the 29th states `P1D`
+
+#### Scenario: An end in a zone nothing defines
+
+- GIVEN a start in a defined zone and `DTEND;TZID=Nowhere:20260401T153000`
+- WHEN the event is converted
+- THEN it states no `duration`, and the `DTEND` returns from the escape hatch
+
 ### Requirement: What JSCalendar normalises
 
 A round trip SHALL change a calendar in these ways and no other.
 
 An `RRULE`'s `UNTIL` is stated in UTC beside a zoned `DTSTART` (RFC 5545 3.3.10), and RFC 8984 states it as a local date-time in the object's `timeZone` (4.3.3). Exporting, a UTC `UNTIL` of a zoned object SHALL be told on that zone's clock, and importing, the `until` of a zoned object SHALL be told back to UTC, read as RFC 5545 3.3.5 reads a written time (the earlier of a fold, the offset before a gap). The zone is the `VTIMEZONE` the calendar defines under the start's `TZID` (importing, one the Group's hatch carries), and behind the `tzdb` feature a zone the database knows, IANA or Windows named, a calendar's own definition completed from the database as `tzdb::zones` completes it; this holds for a lone object too. A UTC `UNTIL` in a fold's second pass reads back as the first, JSCalendar having no way to say which. A floating object's `UNTIL` SHALL stay floating and a UTC object's in UTC. An object shown without a time SHALL keep a `DATE` `UNTIL`, `T00:00:00` in JSCalendar. Without the `tzdb` feature, or for a zone neither the calendar nor the database defines, the wall-clock digits SHALL be carried across unshifted and written back without `Z`: exact for a floating or UTC object, off by the zone's offset exporting any other, and importing a local `UNTIL` that this crate's expansion compares on the start's clock as RFC 8984 does, though RFC 5545 wants UTC there.
 
-A `DTEND` becomes a duration, so an event that ended in another time zone than it started in comes back with the start's zone on both ends.
+A `DTEND` becomes a duration, so an end written in a gap comes back as the time the clock shows at that instant.
 
 Ordering is lost: of the lines inside a component, of the parameters on a line, of the parts of a recurrence rule (written back in RFC 5545 order) and of the items of a `CATEGORIES` (keywords are a set). An `EXDATE` or `RDATE` listing several dates comes back one line per date. A parameter stating what a property means with none (`VALUE` of the default type, `ROLE=REQ-PARTICIPANT`, `RELATED=START`) is not written back, and a parameter value is quoted only where RFC 5545 3.2 needs it. Folds and the case of names are the writer's.
 
@@ -134,7 +164,7 @@ Written as 2.0, an object SHALL set no member 2.0 obsoletes or reserves (bis A.2
 
 Read as 2.0, the organizer is `organizerCalendarAddress`, its Participant the first owner of that address; that Participant is no `ATTENDEE` when it holds the owner role alone, says nothing an `ORGANIZER` cannot and carries no record (conversion 3.6). The `ROLE` is the first of `chair`, `required`, `optional` and `informational`, else a role iCalendar has no word for, else `OWNER` for an owner that is not the organizer. An entry's `method` is the calendar's `METHOD`.
 
-`endTimeZone` is not written, since a span between two zones needs the time-zone database; read, it rides a `JSPROP` and the `DTEND` stays in the start's zone.
+`endTimeZone` names the zone an event ends in when it is not the start's (above).
 
 #### Scenario: A scheduled series
 

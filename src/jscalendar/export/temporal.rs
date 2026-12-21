@@ -7,15 +7,18 @@
 //! `TZID` becomes the zone and its digits the local time.
 //!
 //! A `DTEND` becomes a `duration` (4.1.4): the span between the two ends is
-//! what JSCalendar carries, so an event that ended in another zone than it
-//! started in comes back with the start's zone on both ends.
+//! what JSCalendar carries, measured between the instants the two name, each
+//! on its own [clock](crate::jscalendar::clock).
 //!
 //! An `RRULE`'s `UNTIL` is stated in UTC whenever `DTSTART` is, but RFC 8984
-//! states it in the object's own time zone: it is told on the `VTIMEZONE` the
-//! calendar defines for that zone, else on the database's behind the `tzdb`
-//! feature, else its wall-clock digits are carried across unshifted.
+//! states it in the object's own time zone: it is told on that clock, or its
+//! wall-clock digits are carried across unshifted when nothing defines it.
 
-use alloc::{borrow::ToOwned, format, string::String};
+use alloc::{
+    borrow::{Cow, ToOwned},
+    format,
+    string::String,
+};
 
 use serde_json::{Map, Value, json};
 
@@ -23,14 +26,13 @@ use crate::{
     jcal::datetime::datetime_to_json,
     jscalendar::{
         IcalJscalendarVersion,
+        clock::{self, IcalClocks, crosses},
         export::{Builder, list, param, text},
-        until_zone,
     },
-    param::IcalParamKind,
+    param::{IcalParam, IcalParamKind},
     prop::IcalProp,
     recur::IcalRecurDateTime,
-    tz::IcalTz,
-    value::{IcalValue, duration::IcalDuration},
+    value::IcalValue,
 };
 
 impl Builder<'_> {
@@ -71,22 +73,88 @@ impl Builder<'_> {
             }
         }
 
-        self.member("due", Value::String(due), prop, temporal_params(prop));
+        let due_zone = self.end_zone(prop);
+
+        if !crosses(self.zone.as_deref(), due_zone.as_deref()) {
+            return self.member("due", Value::String(due), prop, temporal_params(prop));
+        }
+
+        let told = civil(&due)
+            .and_then(|due| self.clocks.instant(due_zone.as_deref(), due))
+            .and_then(|due| self.clocks.local(self.zone.as_deref(), due));
+
+        match told {
+            Some(told) => {
+                self.object
+                    .insert("due".to_owned(), Value::String(clock::text(told)));
+                self.note_end("due", prop, due_zone);
+            }
+            None => self.hatch.keep(prop),
+        }
     }
 
     /// `DTEND` is the duration from the start, since JSCalendar states a span
     /// rather than an end (draft 2.3.14).
+    ///
+    /// The zone of an end told on another clock than its start's is the
+    /// `endTimeZone` of 2.0, and goes to the escape hatch of RFC 8984.
     pub(super) fn end(&mut self, prop: &IcalProp<'_>) {
         let start = self.object.get("start").and_then(Value::as_str);
-        let (Some(start), Some(end)) = (start, local(prop)) else {
+        let (Some(start), Some(end)) = (
+            start.and_then(civil),
+            local(prop).as_deref().and_then(civil),
+        ) else {
             return self.hatch.keep(prop);
         };
 
-        let Some(span) = span(start, &end) else {
+        let end_zone = self.end_zone(prop);
+        let zone = self.zone.as_deref().filter(|_| end_zone.is_some());
+
+        let Some(span) = self.clocks.span(start, zone, end, end_zone.as_deref()) else {
             return self.hatch.keep(prop);
         };
 
-        self.member("duration", Value::String(span), prop, temporal_params(prop));
+        let crosses = crosses(zone, end_zone.as_deref());
+        let span = Value::String(span.0.into_owned());
+
+        if !crosses {
+            return self.member("duration", span, prop, temporal_params(prop));
+        }
+
+        self.object.insert("duration".to_owned(), span);
+
+        match (self.version, end_zone) {
+            (IcalJscalendarVersion::V2_0, Some(end_zone)) => {
+                self.object
+                    .insert("endTimeZone".to_owned(), Value::String(end_zone));
+                self.hatch.note("duration", prop, temporal_params(prop));
+            }
+            (_, end_zone) => self.note_end("duration", prop, end_zone),
+        }
+    }
+
+    /// The zone an end is read on: its own, else the start's, and none for a
+    /// day, which no clock tells.
+    fn end_zone(&self, prop: &IcalProp<'_>) -> Option<String> {
+        let day = matches!(prop.value, IcalValue::Date(_))
+            || self.object.get("showWithoutTime") == Some(&Value::Bool(true));
+
+        match day {
+            true => None,
+            false => zone(prop).or_else(|| self.zone.clone()),
+        }
+    }
+
+    /// Record a member converted from an end with the zone it was told on, the
+    /// `Z` of a UTC one included, since the member says neither.
+    fn note_end(&mut self, pointer: &str, prop: &IcalProp<'_>, zone: Option<String>) {
+        let mut told = prop.clone();
+        told.params
+            .retain(|param| param.kind() != Some(IcalParamKind::TzId));
+        told.params
+            .extend(zone.map(|zone| IcalParam::TzId(Cow::Owned(zone))));
+
+        self.hatch.note(pointer, &told, &[]);
     }
 
     /// `RECURRENCE-ID` says which instance of a series this component is.
@@ -131,7 +199,7 @@ impl Builder<'_> {
             (false, false) => "recurrenceRules",
         };
 
-        let rule = rule_to_json(&text, self.zone.as_deref(), self.zones);
+        let rule = rule_to_json(&text, self.zone.as_deref(), self.clocks);
 
         match excluded {
             true => self.excluded_rules.push(rule),
@@ -228,24 +296,16 @@ pub(super) fn zone(prop: &IcalProp<'_>) -> Option<String> {
     }
 }
 
-/// The duration between two JSCalendar date-times, in the iCalendar spelling
-/// JSCalendar borrows for its `duration` member.
-pub(super) fn span(start: &str, end: &str) -> Option<String> {
-    let start = IcalRecurDateTime::parse(&start.replace(['-', ':'], "")).ok()?;
-    let end = IcalRecurDateTime::parse(&end.replace(['-', ':'], "")).ok()?;
-
-    Some(
-        IcalDuration::from_seconds(end.seconds() - start.seconds())
-            .0
-            .into_owned(),
-    )
+/// The civil date-time a JSCalendar one spells.
+fn civil(text: &str) -> Option<IcalRecurDateTime> {
+    IcalRecurDateTime::parse(&text.replace(['-', ':'], "")).ok()
 }
 
 /// A `RECUR` value as a RecurrenceRule object (draft 2.3.36).
 ///
 /// A UTC `UNTIL` is told on the clock of `zone`, the object's own (RFC 8984
-/// 4.3.3), when `zones` or the database defines it.
-pub(super) fn rule_to_json(text: &str, zone: Option<&str>, zones: &[IcalTz]) -> Value {
+/// 4.3.3), when anything defines it.
+pub(super) fn rule_to_json(text: &str, zone: Option<&str>, clocks: &IcalClocks<'_>) -> Value {
     let mut rule = Map::new();
     rule.insert(
         "@type".to_owned(),
@@ -269,12 +329,10 @@ pub(super) fn rule_to_json(text: &str, zone: Option<&str>, zones: &[IcalTz]) -> 
         let converted = match name.as_str() {
             "FREQ" | "WKST" | "RSCALE" | "SKIP" => Value::String(value.to_lowercase()),
             "UNTIL" => {
-                let year = IcalRecurDateTime::parse(value).map(|until| until.year);
-                let value = match (zone, year) {
-                    (Some(id), Ok(year)) if value.ends_with(['Z', 'z']) => {
-                        until_zone(zones, id, year)
-                            .map_or_else(|| value.to_owned(), |zone| zone.told(value))
-                    }
+                let value = match (zone, IcalRecurDateTime::parse(value)) {
+                    (Some(_), Ok(until)) if value.ends_with(['Z', 'z']) => clocks
+                        .local(zone, until.seconds())
+                        .map_or_else(|| value.to_owned(), clock::text),
                     _ => value.to_owned(),
                 };
 
@@ -333,9 +391,14 @@ pub(super) fn rule_member(part: &str) -> Option<&'static str> {
     Some(member)
 }
 
-/// One `BYDAY` item as an NDay object.
+/// One `BYDAY` item as an NDay object, its day the last two characters: the
+/// last two bytes may stand in the middle of one.
 pub(super) fn nday(item: &str) -> Value {
-    let split = item.len().saturating_sub(2);
+    let split = item
+        .char_indices()
+        .rev()
+        .nth(1)
+        .map_or(0, |(index, _)| index);
     let (ordinal, day) = item.split_at(split);
 
     let mut object = Map::new();
