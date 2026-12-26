@@ -8,7 +8,10 @@
 
 use ical::{
     alarm::IcalAlarms,
-    recur::{IcalRecurDateTime, instant::IcalRecurTimeline},
+    recur::{
+        IcalRecurDateTime, IcalRecurRule, expand::IcalRecurExpand, instant::IcalRecurTimeline,
+        set::IcalRecurSet,
+    },
     tree::cst::IcalCst,
     tz::IcalTz,
 };
@@ -165,6 +168,46 @@ fn the_first_occurrence_of_an_endless_rule_takes_few_steps() {
     let found = first(endless).expect("steps left").expect("an occurrence");
     assert_eq!(found.start, day(7, 6));
     assert_eq!(first(&removed), None);
+}
+
+#[test]
+fn a_lazy_walk_ends_with_its_steps() {
+    let set = |lines: &str| {
+        let raw = calendar(&[String::from(lines)]);
+        let cst = IcalCst::parse(&raw).expect("parse");
+        IcalRecurSet::of_uid(&cst.decode().components, "1")
+    };
+
+    let removed =
+        set("DTSTART:20260101T100000Z\r\nRRULE:FREQ=MINUTELY\r\nEXRULE:FREQ=MINUTELY\r\n");
+    let mut steps = STEPS;
+    assert_eq!(removed.expand().next_within(&mut steps), None);
+    assert_eq!(steps, 0);
+
+    let mut walk = removed.expand();
+    walk.skip_to(IcalRecurDateTime::date(2026, 7, 6));
+    walk.stop_after(IcalRecurDateTime::date(2026, 7, 7));
+    let mut steps = STEPS / 10;
+    assert_eq!(walk.next_within(&mut steps), None);
+    assert!(steps > 0);
+
+    let daily = set("DTSTART:20260101T100000Z\r\nRRULE:FREQ=DAILY;COUNT=30\r\n\
+         EXDATE:20260105T100000Z\r\n");
+    let mut walk = daily.expand();
+    let mut steps = STEPS;
+    let mut found = Vec::new();
+    while let Some(occurrence) = walk.next_within(&mut steps) {
+        found.push(occurrence);
+    }
+    assert_eq!(found, daily.expand().collect::<Vec<_>>());
+    assert_eq!(found.len(), 29);
+    assert!(steps > STEPS / 2);
+
+    let rule = IcalRecurRule::parse("FREQ=SECONDLY").expect("rule");
+    let mut walk = IcalRecurExpand::new(rule, IcalRecurDateTime::date(2026, 1, 1));
+    let mut steps = STEPS;
+    while walk.next_within(&mut steps).is_some() {}
+    assert_eq!(steps, 0);
 }
 
 #[test]

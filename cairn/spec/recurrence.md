@@ -336,6 +336,8 @@ An occurrence SHALL be yielded when it starts before `until` and ends after `fro
 
 Every function reading a whole window, or all of a calendar's zones, SHALL have a twin taking the steps it may spend: `IcalRecurTimeline::of_uid_within`, `expand_within` and `first_within`, the first occurrence alone, here; `IcalAlarms::of_uid_within` and `firings_within` ([alarm](./alarm.md)); `tzdb::zones_within` ([tz](./tz.md)). A twin SHALL lower the steps by what it does and answer `None` once none is left, never a part of the answer, so the same steps given to several calls bound them together.
 
+A consumer walking a series itself SHALL have the same bound: `next_within`, beside `next`, on the lazy walks of a rule (`IcalRecurExpand`) and of a set (`IcalRecurSetExpand`). It answers `None` at the end of the walk as well, the steps left telling the two apart. `stop_after`, beside `skip_to`, SHALL end every rule of either walk with a window, the dates and the overrides past it still yielded. Taking so many occurrences from a walk is no such bound: where every one is removed, `next` looks for the first up to the year 9999.
+
 A step is one small thing done: a day tried against a rule, a date read, a zone's transition placed, a repetition passed over. The time and the memory of a call SHALL both stay in proportion to the steps it spends, whatever the calendar says. With steps enough a twin SHALL give what the plain function gives, and the same calendar, zones and window SHALL always take the same steps, on any machine.
 
 An ordinary series SHALL take few, however long it has run: twenty years of a weekly series are read, one of its weeks walked and its alarms listed, in under twenty thousand.
@@ -349,6 +351,11 @@ An ordinary series SHALL take few, however long it has run: twenty years of a we
 - GIVEN an event with `RRULE:FREQ=MINUTELY`
 - WHEN its first occurrence in a week is asked for within 20,000 steps
 - THEN it is the week's first minute, and `None` once an `EXRULE:FREQ=MINUTELY` removes every instance
+
+#### Scenario: A lazy walk yielding nothing
+- GIVEN a set of `RRULE:FREQ=MINUTELY` and `EXRULE:FREQ=MINUTELY`
+- WHEN its walk is asked for its next occurrence within 200,000 steps
+- THEN the answer is `None` and no step is left, and some are when the walk is stopped after a day
 
 #### Scenario: A rule matching nothing
 - GIVEN an event of January with `RRULE:FREQ=MINUTELY;BYMONTH=2;BYMONTHDAY=30`

@@ -289,14 +289,18 @@ impl IcalRecurExpand {
     /// Ends the walk after `until` at the latest, as an `UNTIL` of the rule's
     /// own does, so that a rule matching nothing more is not followed to the
     /// last year.
-    pub(crate) fn stop_after(&mut self, until: IcalRecurDateTime) {
+    pub fn stop_after(&mut self, until: IcalRecurDateTime) -> &mut Self {
         let until = self.rule.until.map_or(until, |own| own.min(until));
         self.rule.until = Some(until);
+        self
     }
 
-    /// The next occurrence, `None` once the walk is over or no step is left,
-    /// which the steps tell apart.
-    pub(crate) fn next_within(&mut self, steps: &mut u64) -> Option<IcalRecurDateTime> {
+    /// The next occurrence within `steps`, lowered by what finding it takes:
+    /// `None` once the walk is over, or once no step is left, which the steps
+    /// tell apart (see the [recurrence](crate::recur) header).
+    ///
+    /// A walk out of steps does not resume with more.
+    pub fn next_within(&mut self, steps: &mut u64) -> Option<IcalRecurDateTime> {
         while !self.done {
             while self.index < self.buffer.len() {
                 let candidate = self.buffer[self.index];

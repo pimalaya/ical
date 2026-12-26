@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
   A calendar nobody vouches for can ask for endless work, such as a rule recurring every second or an alarm repeating four billion times. Each call lowers the steps it is given and answers `None` once none is left.
 
+- Added `next_within` and `stop_after` to `IcalRecurSetExpand` and `IcalRecurExpand`: the next occurrence of a lazy walk within a number of steps, and the end of the walk with a window.
+
+  Taking so many occurrences from a walk does not bound it where every one is removed: `RRULE:FREQ=MINUTELY` beside `EXRULE:FREQ=MINUTELY` was followed to the year 9999.
+
 - Added `IcalAlarms::holders` and `IcalAlarms::timeline`, the components whose alarms fire and the occurrences they count from. `firings_within` gives each firing with its occurrence.
 - Added `IcalTzTransitions::zone`, the zone whose transitions they are.
 

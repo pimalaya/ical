@@ -43,18 +43,22 @@
 //! A calendar off the wire can ask for more work than anybody waits for: a
 //! rule recurring every second, an `EXRULE` removing every instance of it, a
 //! zone of a million transitions, an alarm repeating four billion times. A
-//! lazy walk is bounded by whoever takes from it, but a function reading a
-//! whole window has nobody to stop it.
+//! function reading a whole window has nobody to stop it, and taking so many
+//! occurrences from a lazy walk stops nothing where every one is removed:
+//! [`IcalRecurSetExpand::stop_after`] ends such a walk with its window.
 //!
 //! Each such function therefore has a twin named `within`, such as
-//! [`IcalRecurTimeline::expand_within`]: it takes the steps it may still
-//! spend, lowers them as it goes, and answers `None` once none is left. A
-//! step is one small thing done, a day tried against a rule, a date read, a
+//! [`IcalRecurTimeline::expand_within`], and each lazy walk a `next_within`,
+//! such as [`IcalRecurSetExpand::next_within`]: it takes the steps it may
+//! still spend, lowers them as it goes, and answers `None` once none is left.
+//! A step is one small thing done, a day tried against a rule, a date read, a
 //! zone's transition placed, so a budget bounds the time and the memory
 //! whatever the calendar says. The same steps given to several calls bound
 //! them together.
 //!
 //! [`IcalRecurTimeline::expand_within`]: instant::IcalRecurTimeline::expand_within
+//! [`IcalRecurSetExpand::next_within`]: set::IcalRecurSetExpand::next_within
+//! [`IcalRecurSetExpand::stop_after`]: set::IcalRecurSetExpand::stop_after
 
 mod civil;
 pub mod expand;
