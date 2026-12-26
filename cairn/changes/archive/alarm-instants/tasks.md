@@ -14,7 +14,7 @@ change: alarm-instants
 - [x] `ACKNOWLEDGED` and an alarm `UID` carried on each firing
 - [x] Tests: one per rule, a weekly series with a moved instance, a missing anchor reported
 - [x] `cargo fmt`, `cargo test --all-features`, `cargo clippy --all-features`, `cargo build --no-default-features` (no std leak), tarpaulin on the new module
-- [ ] Fold into spec/alarm.md, log entry, CHANGELOG under Unreleased
+- [x] Fold into spec/alarm.md, log entry, CHANGELOG
 
 ## Notes
 

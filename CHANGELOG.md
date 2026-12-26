@@ -61,6 +61,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Added `IcalRecurTimeline::of_component`, walking a component with no `UID` as a series of its own.
 - Added `IcalRecurSet::of_uid_in`, reading a set through a given zone list.
 - Added `IcalRecurSet::exdays`, the days a `DATE` `EXDATE` names beside a `DATE-TIME` start.
+- Added the `alarm` module and its `IcalAlarms`, listing when the `VALARM`s of an event or to-do fire over a window.
+
+  Each `IcalAlarmFiring` names its alarm, its occurrence and its instant, and an alarm that cannot fire is reported.
+
 - Added `IcalDuration::nominal`, a duration as wall-clock days and exact seconds.
 - Added `IcalTz::of_components`, every zone the `VTIMEZONE`s of a calendar define.
 - Added `IcalTz::x_wr_timezone` and `IcalTz::apply_x_wr_timezone`, reading UTC and floating times on the zone `X-WR-TIMEZONE` names.

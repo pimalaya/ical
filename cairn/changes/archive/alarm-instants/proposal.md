@@ -1,7 +1,7 @@
 ---
 cairn: change
 id: alarm-instants
-status: active
+status: landed
 created: 2026-10-27
 ---
 
