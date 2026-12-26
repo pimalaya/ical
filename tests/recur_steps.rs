@@ -6,6 +6,8 @@
 
 #![cfg(feature = "parser")]
 
+use std::iter;
+
 use ical::{
     alarm::IcalAlarms,
     recur::{
@@ -202,6 +204,18 @@ fn a_lazy_walk_ends_with_its_steps() {
     assert_eq!(found, daily.expand().collect::<Vec<_>>());
     assert_eq!(found.len(), 29);
     assert!(steps > STEPS / 2);
+
+    let raw = calendar(&[String::from(
+        "DTSTART:20260101T100000Z\r\nRRULE:FREQ=MINUTELY\r\n",
+    )]);
+    let cst = IcalCst::parse(&raw).expect("parse");
+    let timeline = IcalRecurTimeline::of_uid(&cst.decode().components, "1", &[]);
+    let mut walk = timeline.expand(day(7, 6), day(7, 13));
+    let mut steps = STEPS / 10;
+    let found = iter::from_fn(|| walk.next_within(&mut steps)).count();
+    let whole = timeline.expand(day(7, 6), day(7, 13)).count();
+    assert!((1..whole).contains(&found), "{found} of {whole}");
+    assert_eq!(steps, 0);
 
     let rule = IcalRecurRule::parse("FREQ=SECONDLY").expect("rule");
     let mut walk = IcalRecurExpand::new(rule, IcalRecurDateTime::date(2026, 1, 1));

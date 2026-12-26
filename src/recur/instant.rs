@@ -422,9 +422,15 @@ impl Iterator for IcalRecurTimelineExpand<'_> {
 }
 
 impl IcalRecurTimelineExpand<'_> {
-    /// The next occurrence in the window, `None` once the walk is over or no
-    /// step is left, which the steps tell apart.
-    pub(crate) fn next_within(&mut self, steps: &mut u64) -> Option<IcalRecurInstant> {
+    /// The next occurrence in the window within `steps`, lowered by what
+    /// finding it takes: `None` once the walk is over, or once no step is
+    /// left, which the steps tell apart (see the [recurrence](crate::recur)
+    /// header).
+    ///
+    /// Beside [`expand_within`](IcalRecurTimeline::expand_within) it holds one
+    /// occurrence at a time, for a consumer keeping the first ones alone. A
+    /// walk out of steps does not resume with more.
+    pub fn next_within(&mut self, steps: &mut u64) -> Option<IcalRecurInstant> {
         loop {
             let instant = self.next_placed(steps)?;
 
