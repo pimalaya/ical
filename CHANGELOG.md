@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Fixed two participants, locations, links or alarms sharing a JSCalendar key, the second replacing the first: a line with no `JSID` beside ones that carry it, a `JSID` stated twice, or a 2.0 organizer that is not the first participant.
 - Fixed what an `ATTENDEE`, `ORGANIZER`, `LOCATION`, `VLOCATION`, `CONFERENCE`, `ATTACH`, `VALARM` or `RELATED-TO` has no word for being lost from JSCalendar, such as the roles of a participant, its `locationId` or the `size` of a link: each member rides a `JSPROP` and comes back.
 - Fixed a `JSPROP` pointing inside a member the conversion wrote being ignored, and the key of a location or participant that converts to a component being lost.
+- Fixed a rule ending before its `UNTIL`: the last hour or minute of a rule with a `BYMINUTE` or `BYSECOND`, and the December days of its last `BYWEEKNO=1`, could be left out, or left in when an `EXRULE` was to remove them.
 
 ## [0.7.3] - 2026-11-20
 

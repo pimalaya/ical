@@ -53,6 +53,20 @@ Every call to `next` SHALL do bounded work, whatever the shape of the rule, and 
 - WHEN the iterator is driven past the year 2183
 - THEN it keeps yielding, since the rule is satisfiable
 
+### Requirement: A rule ends at its UNTIL
+
+`UNTIL` SHALL bound the occurrences alone: every one at or before it SHALL be yielded, those of the last period included, wherever the period opens. An hourly or minutely period opens on its hour or minute, whatever the minute and second of the start, and the first week of a year may open in the year before.
+
+#### Scenario: An hourly rule ending on the hour
+- GIVEN a start at 09:30 and `FREQ=HOURLY;BYMINUTE=0,30` ending `UNTIL` 12:00 the same day
+- WHEN the rule is expanded
+- THEN its last occurrence is at 12:00, not at 11:30
+
+#### Scenario: A first week opening in the year before
+- GIVEN a start on 1 January 2024 and `FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO;UNTIL=20251231`
+- WHEN the rule is expanded
+- THEN its occurrences are 1 January 2024, 30 December 2024 and 29 December 2025
+
 ### Requirement: A walk skips ahead
 
 `IcalRecurExpand::skip_to` and `IcalRecurSetExpand::skip_to` SHALL make the next occurrence yielded the first at or after the given date-time (by identity, for a set), yielding exactly what the full walk yields from there. A rule with no `COUNT` SHALL jump its cursor to the period before the one the date-time falls in, on the `INTERVAL` lattice, so the cost does not grow with the distance from the start; a rule with `COUNT` SHALL walk the earlier occurrences, counted and not yielded, a walk `COUNT` bounds.

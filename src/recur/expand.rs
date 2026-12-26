@@ -311,7 +311,10 @@ impl IcalRecurExpand {
         loop {
             if self.cursor.year > MAX_YEAR
                 || *budget == 0
-                || self.rule.until.is_some_and(|until| self.cursor > until)
+                || self
+                    .rule
+                    .until
+                    .is_some_and(|until| self.cursor > until && self.opening() > until)
             {
                 return false;
             }
@@ -466,6 +469,26 @@ impl IcalRecurExpand {
             _ => return None,
         };
         Some(i64::from(self.rule.interval) * unit)
+    }
+
+    /// The earliest date-time the period the cursor sits on can hold: an
+    /// hourly or minutely cursor carries the minute and second of the start,
+    /// which a `BY` part may name one before, and the first week of a year may
+    /// open in the year before.
+    fn opening(&self) -> IcalRecurDateTime {
+        match self.rule.freq {
+            IcalRecurFreq::Secondly => self.cursor,
+            IcalRecurFreq::Minutely => IcalRecurDateTime {
+                second: 0,
+                ..self.cursor
+            },
+            IcalRecurFreq::Hourly => IcalRecurDateTime {
+                minute: 0,
+                second: 0,
+                ..self.cursor
+            },
+            _ => date_of(self.period_days().0),
+        }
     }
 
     /// The first and last day of the period the cursor sits on, inclusive.
@@ -1107,6 +1130,37 @@ mod tests {
             dates(&[(1997, 9, 2), (1997, 9, 3), (1997, 9, 4)])
         );
         assert!(expand("FREQ=DAILY;COUNT=0", start, 10).is_empty());
+    }
+
+    #[test]
+    fn keeps_the_last_period_up_to_its_until() {
+        let start = IcalRecurDateTime {
+            hour: 9,
+            minute: 30,
+            second: 30,
+            ..IcalRecurDateTime::date(2024, 1, 1)
+        };
+        let last = |rule: &str| *expand(rule, start, 100).last().unwrap();
+
+        let noon = IcalRecurDateTime {
+            hour: 12,
+            minute: 0,
+            ..start
+        };
+        let hourly = "FREQ=HOURLY;BYMINUTE=0,30;UNTIL=20240101T120030";
+        assert_eq!(last(hourly), noon);
+
+        let whole = IcalRecurDateTime {
+            minute: 33,
+            second: 0,
+            ..start
+        };
+        let minutely = "FREQ=MINUTELY;BYSECOND=0,30;UNTIL=20240101T093300";
+        assert_eq!(last(minutely), whole);
+
+        let week = "FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO;UNTIL=20251231";
+        assert_eq!((last(week).month, last(week).day), (12, 29));
+        assert_eq!(expand(week, start, 100).len(), 3);
     }
 
     #[test]
