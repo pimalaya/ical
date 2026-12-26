@@ -17,7 +17,7 @@ use crate::{
     component::{IcalComponent, IcalComponentKind, IcalComponentName},
     jscalendar::{
         hatch::{hatch_of, kept_components, kept_props},
-        import::{keyed, keys, named, plain, text_prop},
+        import::{jsid, keyed, keys, named, plain, text_prop},
     },
     param::IcalParam,
     prop::{IcalProp, IcalPropKind},
@@ -41,7 +41,7 @@ pub(super) fn participant(
     let address = address(participant).unwrap_or_default();
 
     if participant.get("iCalendar").is_some() {
-        return Err(vparticipant(participant, address));
+        return Err(vparticipant(key, participant, address));
     }
 
     let owner = participant
@@ -158,12 +158,26 @@ pub(super) fn participant(
         });
     }
 
+    // NOTE: A 2.0 record holds the parameters 2.0 has no member for, which an
+    // object may state as members all the same.
+    let mut held = Vec::new();
+    prop.params.retain(|param| {
+        let kind = param.kind();
+        let first = kind.is_none() || !held.contains(&kind);
+        held.push(kind);
+        first
+    });
+
     Ok(keyed(prop, key))
 }
 
 /// A Participant that carries its own escape hatch, as a `PARTICIPANT`
 /// component.
-pub(super) fn vparticipant(participant: &Value, address: &str) -> IcalComponent<'static> {
+pub(super) fn vparticipant(
+    key: &str,
+    participant: &Value,
+    address: &str,
+) -> IcalComponent<'static> {
     let hatch = participant.as_object().and_then(hatch_of);
 
     let mut props = Vec::new();
@@ -187,11 +201,10 @@ pub(super) fn vparticipant(participant: &Value, address: &str) -> IcalComponent<
         ));
     }
 
-    props.extend(
-        kept_props(hatch, IcalVersion::V2_0)
-            .into_iter()
-            .map(IcalProp::into_owned),
-    );
+    let kept = kept_props(hatch, IcalVersion::V2_0);
+    let jsid = jsid(&kept, key);
+    props.extend(kept.into_iter().map(IcalProp::into_owned));
+    props.extend(jsid);
 
     IcalComponent {
         name: IcalComponentName::Kind(IcalComponentKind::Participant),

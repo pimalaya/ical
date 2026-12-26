@@ -13,11 +13,11 @@ use crate::{
     component::{IcalComponent, IcalComponentKind, IcalComponentName},
     jscalendar::{
         hatch::{hatch_of, kept_components, kept_props},
-        import::{plain, temporal::basic},
+        import::{jsid, plain, temporal::basic},
     },
     param::IcalParam,
-    prop::{IcalProp, IcalPropKind, IcalPropName},
-    value::{IcalValue, datetime::IcalDateTime, text::IcalText},
+    prop::{IcalProp, IcalPropKind},
+    value::{IcalValue, datetime::IcalDateTime},
     version::IcalVersion,
 };
 
@@ -39,24 +39,9 @@ pub(super) fn alarm(key: &str, alert: &Value) -> IcalComponent<'static> {
     }
 
     let kept = kept_props(hatch, IcalVersion::V2_0);
-
-    // NOTE: An alarm names itself with its UID where the hatch kept one, so a
-    // JSID is needed only when the key says something the UID does not (draft
-    // 2.2.2, 4.1.1).
-    let named = kept.iter().any(|prop| {
-        prop.name.eq_ignore_ascii_case("UID")
-            && matches!(&prop.value, IcalValue::Text(text) if text.0 == key)
-    });
-
+    let jsid = jsid(&kept, key);
     props.extend(kept.into_iter().map(IcalProp::into_owned));
-
-    if !named {
-        props.push(IcalProp {
-            name: IcalPropName::Unknown(Cow::Owned("JSID".to_owned())),
-            params: Vec::new(),
-            value: IcalValue::Text(IcalText(Cow::Owned(key.to_owned()))),
-        });
-    }
+    props.extend(jsid);
 
     IcalComponent {
         name: IcalComponentName::Kind(IcalComponentKind::VAlarm),

@@ -55,10 +55,11 @@
 //!
 //! Importing, the mirror hatch applies: a member with no iCalendar
 //! counterpart becomes a `JSPROP` property holding its JSON, located by a
-//! `JSPTR` parameter (draft 4.1.2, 4.2.2).
+//! `JSPTR` parameter (draft 4.1.2, 4.2.2). So does what a line or component
+//! does not tell of the participant, place, link or alert it stands for.
 //!
-//! A collection key that was not simply the element's position is carried on
-//! a `JSID` parameter so it survives the next conversion.
+//! The key of each of these is carried on a `JSID` parameter or property so
+//! it survives the next conversion, and no two take one key.
 //!
 //! ## What normalises
 //!
@@ -76,7 +77,9 @@
 //! a floating or UTC object and off by that zone's offset for any other.
 //!
 //! A `DTEND` becomes a duration, so an event that ended in another time zone
-//! than it started in comes back with the start's zone on both ends.
+//! than it started in comes back with the start's zone on both ends. The
+//! occurrences an `EXDATE`, `RDATE` or `RECURRENCE-ID` names in another zone
+//! come back in the zone of the series.
 //!
 //! 2.0 can name that end zone in `endTimeZone`, but a span between two zones
 //! needs the time-zone database too, so it is not written. Read, it rides a
@@ -93,18 +96,16 @@
 mod export;
 mod hatch;
 mod import;
+mod local;
 mod patch;
 
 use core::{error, fmt, ops};
 
-use alloc::{
-    borrow::Cow,
-    string::{String, ToString},
-};
+use alloc::string::{String, ToString};
 
 use serde_json::Value;
 
-use crate::{ical::Ical, tz::IcalTz};
+use crate::ical::Ical;
 
 /// What a JSCalendar value cannot be read as.
 ///
@@ -211,20 +212,6 @@ impl<'a> Ical<'a> {
             Some(kind) => Err(IcalJscalendarError::NotAGroup(kind.to_string())),
         }
     }
-}
-
-/// The zone an `UNTIL` in `year` is told on: the one `zones` defines under
-/// `tzid`, completed from the database, else the database's.
-#[cfg(feature = "tzdb")]
-fn until_zone<'z>(zones: &'z [IcalTz], tzid: &str, year: i32) -> Option<Cow<'z, IcalTz>> {
-    crate::tzdb::zone_in(zones, tzid, year).map(Cow::Owned)
-}
-
-/// The zone an `UNTIL` in `year` is told on: the one `zones` defines under
-/// `tzid`, there being no database to ask.
-#[cfg(not(feature = "tzdb"))]
-fn until_zone<'z>(zones: &'z [IcalTz], tzid: &str, _year: i32) -> Option<Cow<'z, IcalTz>> {
-    zones.iter().find(|zone| zone.id == tzid).map(Cow::Borrowed)
 }
 
 #[cfg(test)]

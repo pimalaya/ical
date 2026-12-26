@@ -22,7 +22,7 @@ use crate::{
         IcalJscalendarVersion,
         export::{
             Builder, Organizer, PARTICIPANT_PARAMS, PARTICIPANT_PARAMS_V2, component_key,
-            jsid_param, key, param, set, text, values,
+            jsid_param, param, set, text, values,
         },
         hatch::IcalHatch,
     },
@@ -39,7 +39,9 @@ impl Builder<'_> {
             return self.hatch.keep(prop);
         };
 
-        let key = key(&self.participants, prop);
+        let key = self
+            .keys
+            .take("participants", &self.participants, jsid_param(prop));
 
         if self.version == IcalJscalendarVersion::V2_0 {
             let mut object = Map::new();
@@ -98,7 +100,9 @@ impl Builder<'_> {
             return self.attendee_v2(prop, address);
         }
 
-        let key = key(&self.participants, prop);
+        let key = self
+            .keys
+            .take("participants", &self.participants, jsid_param(prop));
         let mut object = participant(prop, &address, self.version);
 
         let roles = set(values(prop, IcalParamKind::Role)
@@ -167,7 +171,7 @@ impl Builder<'_> {
         });
 
         let Some(held) = joined else {
-            let key = key(&self.participants, prop);
+            let key = self.keys.take("participants", &self.participants, jsid);
             let pointer = format!("participants/{key}");
             self.participants.insert(key, Value::Object(object));
             return self.hatch.note(&pointer, prop, PARTICIPANT_PARAMS_V2);
@@ -186,6 +190,9 @@ impl Builder<'_> {
 
         self.participants.remove(&held);
         let key = jsid.unwrap_or(held);
+        let key = self
+            .keys
+            .take("participants", &self.participants, Some(key));
         let pointer = format!("participants/{key}");
         self.participants.insert(key, Value::Object(object));
 
@@ -267,7 +274,9 @@ impl Builder<'_> {
             object.insert("iCalendar".to_owned(), hatch);
         }
 
-        let key = component_key(&self.participants, component);
+        let key = self
+            .keys
+            .take("participants", &self.participants, component_key(component));
         self.participants.insert(key, Value::Object(object));
     }
 

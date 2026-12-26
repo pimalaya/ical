@@ -5,8 +5,8 @@
 //!
 //! A recurrence override is stored as the patch that turns the series into that
 //! one instance (RFC 8984 4.3.5), so converting an overriding `VEVENT` needs
-//! the difference between two converted objects, and reading one back needs the
-//! difference applied. Both live here.
+//! the difference between two converted objects ([`fold`]), and reading one
+//! back needs the difference applied ([`unfold`]). Both live here.
 
 use alloc::{
     borrow::ToOwned,
@@ -17,7 +17,10 @@ use alloc::{
 
 use serde_json::{Map, Value};
 
-use crate::jscalendar::IcalJscalendarVersion;
+use crate::{
+    jscalendar::{IcalJscalendarVersion, local},
+    recur::IcalRecurDateTime,
+};
 
 /// The members an RFC 8984 recurrence override patch must not touch (4.3.5).
 ///
@@ -56,6 +59,75 @@ const UNPATCHABLE_V2: [&str; 11] = [
     "uid",
 ];
 
+/// The patch that turns `series` into the occurrence `over` stands for, `id`
+/// being its recurrence id.
+///
+/// An occurrence naming no start is read at its recurrence id, so one whose
+/// start is that of its series names it, though the two do not differ.
+pub(crate) fn fold(
+    series: &Map<String, Value>,
+    id: &str,
+    over: &Map<String, Value>,
+    version: IcalJscalendarVersion,
+) -> Map<String, Value> {
+    let mut patch = diff(series, over, version);
+    let inherited = inherited(series, id);
+
+    for member in ["start", "due"] {
+        let at = over.get(member);
+
+        if let Some(at) = at.filter(|_| at != inherited.get(member)) {
+            patch.insert(member.to_owned(), at.clone());
+        }
+    }
+
+    patch
+}
+
+/// The occurrence of `series` a patch describes, `id` being its recurrence id.
+pub(crate) fn unfold(
+    series: &Map<String, Value>,
+    id: &str,
+    patch: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut occurrence = inherited(series, id);
+    apply(&mut occurrence, patch);
+    occurrence
+}
+
+/// What an occurrence is before its patch: its series, the start moved onto
+/// the recurrence id (RFC 8984 4.3.5).
+///
+/// A Task with no start recurs on its due date (4.3.3), which moves instead.
+/// One with both keeps the time between the two, as an occurrence of a `VTODO`
+/// does.
+fn inherited(series: &Map<String, Value>, id: &str) -> Map<String, Value> {
+    let date = |member: &str| series.get(member).and_then(Value::as_str);
+    let mut occurrence = series.clone();
+
+    let (start, due) = match (date("start"), date("due")) {
+        (Some(start), Some(due)) => (Some(id.to_owned()), moved(due, start, id)),
+        (Some(_), None) => (Some(id.to_owned()), None),
+        (None, Some(_)) => (None, Some(id.to_owned())),
+        (None, None) => (None, None),
+    };
+
+    for (member, at) in [("start", start), ("due", due)] {
+        if let Some(at) = at {
+            occurrence.insert(member.to_owned(), Value::String(at));
+        }
+    }
+
+    occurrence
+}
+
+/// A date-time as far from `to` as it was from `from`.
+fn moved(at: &str, from: &str, to: &str) -> Option<String> {
+    let seconds = |text: &str| local::parse(text).map(|at| at.seconds());
+    let at = seconds(to)? + seconds(at)? - seconds(from)?;
+    Some(local::text(IcalRecurDateTime::from_seconds(at)))
+}
+
 /// The patch that turns `base` into `over`.
 ///
 /// Nested objects are walked so the patch names the smallest member that
@@ -64,7 +136,7 @@ const UNPATCHABLE_V2: [&str; 11] = [
 ///
 /// JSCalendar 2.0 forbids a pointer onto a participant's `calendarAddress`
 /// too, so an override that readdresses one replaces it whole.
-pub(crate) fn diff(
+fn diff(
     base: &Map<String, Value>,
     over: &Map<String, Value>,
     version: IcalJscalendarVersion,
@@ -131,6 +203,18 @@ pub(crate) fn apply(target: &mut Map<String, Value>, patch: &Map<String, Value>)
     }
 }
 
+/// Whether an object holds a member at a pointer.
+pub(crate) fn holds(target: &Map<String, Value>, pointer: &str) -> bool {
+    let Some((head, rest)) = pointer.split_once('/') else {
+        return target.contains_key(&unescape(pointer));
+    };
+
+    match target.get(&unescape(head)) {
+        Some(Value::Object(inner)) => holds(inner, rest),
+        _ => false,
+    }
+}
+
 /// Collect the differences between two objects under one pointer prefix.
 fn walk(
     base: &Map<String, Value>,
@@ -183,7 +267,7 @@ fn set(target: &mut Map<String, Value>, pointer: &str, value: Value) {
 }
 
 /// One pointer segment appended to a prefix.
-fn join(prefix: &str, key: &str) -> String {
+pub(crate) fn join(prefix: &str, key: &str) -> String {
     match prefix.is_empty() {
         true => escape(key),
         false => format!("{prefix}/{}", escape(key)),
@@ -196,7 +280,7 @@ fn escape(segment: &str) -> String {
 }
 
 /// Undo the RFC 6901 escapes of one pointer segment.
-fn unescape(segment: &str) -> String {
+pub(crate) fn unescape(segment: &str) -> String {
     match segment.contains('~') {
         true => segment.replace("~1", "/").replace("~0", "~"),
         false => segment.to_owned(),

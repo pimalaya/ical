@@ -21,7 +21,7 @@ use crate::{
     jscalendar::{
         hatch::IcalConverted,
         import::{RULE_ORDER, scalar, text_prop},
-        until_zone,
+        local,
     },
     param::IcalParam,
     prop::{IcalProp, IcalPropKind},
@@ -106,14 +106,8 @@ pub(super) fn occurrence(
 
 /// The date-time a start and a duration end at, in the JSCalendar spelling.
 pub(super) fn ends(start: &str, span: &str) -> Option<String> {
-    let start = IcalRecurDateTime::parse(&basic(start)).ok()?;
-    let end =
-        IcalRecurDateTime::from_seconds(start.seconds() + IcalDuration::from(span).seconds()?);
-
-    Some(format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        end.year, end.month, end.day, end.hour, end.minute, end.second
-    ))
+    let end = local::parse(start)?.seconds() + IcalDuration::from(span).seconds()?;
+    Some(local::text(IcalRecurDateTime::from_seconds(end)))
 }
 
 /// A JSCalendar date-time back in the iCalendar basic spelling.
@@ -219,7 +213,7 @@ fn utc_text(zones: &[IcalTz], tzid: &str, local: &str) -> Option<String> {
     }
 
     let local = IcalRecurDateTime::parse(local).ok()?;
-    let zone = until_zone(zones, tzid, local.year)?;
+    let zone = local::zone(zones, tzid, local.year)?;
     let at = IcalRecurDateTime::from_seconds(zone.resolve(local).literal_instant(local));
 
     Some(format!(

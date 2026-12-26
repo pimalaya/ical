@@ -14,6 +14,7 @@ mod temporal;
 
 use alloc::{
     borrow::{Cow, ToOwned},
+    collections::{BTreeMap, BTreeSet},
     string::{String, ToString},
     vec,
     vec::Vec,
@@ -24,7 +25,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     component::{IcalComponent, IcalComponentKind, IcalComponentName},
     ical::Ical,
-    jscalendar::{IcalJscalendarVersion, export::temporal::utc, hatch::IcalHatch, patch},
+    jscalendar::{IcalJscalendarVersion, export::temporal::utc, hatch::IcalHatch, local, patch},
     param::{IcalParam, IcalParamKind},
     prop::{IcalProp, IcalPropKind, IcalPropName},
     tz::IcalTz,
@@ -98,6 +99,19 @@ pub(crate) fn group(ical: &Ical<'_>, version: IcalJscalendarVersion) -> Value {
             continue;
         };
 
+        let zone = |object: &Map<String, Value>, member: &str| {
+            object
+                .get(member)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let id = local::told(
+            id,
+            zone(&over.object, "recurrenceIdTimeZone").as_deref(),
+            zone(base, "timeZone").as_deref(),
+            &zones,
+        );
+
         let overrides = objects[*main]
             .as_mut()
             .expect("a main entry that was converted")
@@ -106,7 +120,7 @@ pub(crate) fn group(ical: &Ical<'_>, version: IcalJscalendarVersion) -> Value {
 
         if let Some(overrides) = overrides.as_object_mut() {
             let mut merged = overrides
-                .get(id)
+                .get(&id)
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
@@ -120,8 +134,8 @@ pub(crate) fn group(ical: &Ical<'_>, version: IcalJscalendarVersion) -> Value {
                 continue;
             }
 
-            merged.extend(patch::diff(base, &over.object, version));
-            overrides.insert(id.clone(), Value::Object(merged));
+            merged.extend(patch::fold(base, &id, &over.object, version));
+            overrides.insert(id, Value::Object(merged));
         }
     }
 
@@ -265,6 +279,16 @@ fn calendar_prop(
     hatch.note(pointer, prop, &[]);
 }
 
+/// The members of the Event or Task one component tells, alone.
+pub(super) fn members(
+    component: &IcalComponent<'_>,
+    task: bool,
+    version: IcalJscalendarVersion,
+    zones: &[IcalTz],
+) -> Map<String, Value> {
+    entry(component, task, version, zones).object
+}
+
 /// One `VEVENT` or `VTODO` as an Event or Task object.
 fn entry(
     component: &IcalComponent<'_>,
@@ -292,6 +316,7 @@ fn entry(
         recurrence_id: None,
         series: false,
         task,
+        keys: Keys::new(component),
         zone: None,
         jsprops: Map::new(),
         version,
@@ -311,14 +336,20 @@ fn entry(
         }),
     );
 
-    // NOTE: A DTEND is a span from the start, so it cannot convert until the
-    // start has, and iCalendar does not say in which order the two are written.
+    // NOTE: A DTEND is a span from the start and an EXDATE is told on its clock,
+    // so neither can convert until the start has, and iCalendar does not say in
+    // which order they are written.
     // A 2.0 ORGANIZER goes first, so the ATTENDEE of its address can join the
     // Participant it made.
     let rank = |prop: &IcalProp<'_>| match prop.name {
         IcalPropName::Kind(IcalPropKind::Organizer) if version == IcalJscalendarVersion::V2_0 => 0,
-        IcalPropName::Kind(IcalPropKind::DtEnd)
-        | IcalPropName::Kind(IcalPropKind::RRule | IcalPropKind::ExRule) => 2,
+        IcalPropName::Kind(
+            IcalPropKind::DtEnd
+            | IcalPropKind::RRule
+            | IcalPropKind::ExRule
+            | IcalPropKind::RDate
+            | IcalPropKind::ExDate,
+        ) => 2,
         _ => 1,
     };
 
@@ -357,6 +388,7 @@ pub(super) struct Builder<'z> {
     recurrence_id: Option<String>,
     series: bool,
     task: bool,
+    keys: Keys,
     /// The time zone `DTSTART` referenced, which every other temporal member
     /// is read against.
     zone: Option<String>,
@@ -587,31 +619,79 @@ pub(super) const PARTICIPANT_PARAMS_V2: &[IcalParamKind] = &[
     IcalParamKind::Rsvp,
 ];
 
-/// The key an element takes in the collection it joins: what its `JSID` says,
-/// else its position, which is stable for as long as the source is (draft
-/// 2.1.3).
-pub(super) fn key(collection: &Map<String, Value>, prop: &IcalProp<'_>) -> String {
-    jsid_param(prop).unwrap_or_else(|| (collection.len() + 1).to_string())
+/// The keys the elements of one entry take in the collections they join.
+pub(super) struct Keys {
+    /// The keys a `JSID` names or a `JSPTR` points into.
+    named: BTreeSet<String>,
+    /// The last position given in each collection.
+    positions: BTreeMap<&'static str, usize>,
 }
 
-/// The same, for an element that is a whole component: its `JSID` property,
-/// else its `UID`, else its position.
-pub(super) fn component_key(
-    collection: &Map<String, Value>,
-    component: &IcalComponent<'_>,
-) -> String {
-    let jsid = component.props.iter().find_map(|prop| match &prop.name {
+impl Keys {
+    /// The keys of the entry a component converts to, none given yet.
+    fn new(component: &IcalComponent<'_>) -> Self {
+        let pointed = component
+            .props
+            .iter()
+            .filter_map(jsprop)
+            .filter_map(|(pointer, _)| Some(patch::unescape(pointer.split('/').nth(1)?)));
+
+        let named = component.props.iter().filter_map(jsid_param);
+        let children = component.components.iter().filter_map(jsid);
+
+        Self {
+            named: named.chain(children).chain(pointed).collect(),
+            positions: BTreeMap::new(),
+        }
+    }
+
+    /// The key of the element joining a collection: the one it states, else
+    /// its position, which is stable for as long as the source is (draft
+    /// 2.1.3).
+    ///
+    /// No two elements share a key, or the second would replace the first: a
+    /// stated one already held gives way to a position, and a position steps
+    /// over the keys named elsewhere in the entry.
+    pub(super) fn take(
+        &mut self,
+        member: &'static str,
+        collection: &Map<String, Value>,
+        stated: Option<String>,
+    ) -> String {
+        if let Some(key) = stated.filter(|key| !collection.contains_key(key)) {
+            return key;
+        }
+
+        let position = self.positions.entry(member).or_default();
+        *position = (*position).max(collection.len());
+
+        loop {
+            *position += 1;
+            let key = position.to_string();
+
+            if !collection.contains_key(&key) && !self.named.contains(&key) {
+                return key;
+            }
+        }
+    }
+}
+
+/// The `JSID` property a component carries, if any.
+fn jsid(component: &IcalComponent<'_>) -> Option<String> {
+    component.props.iter().find_map(|prop| match &prop.name {
         IcalPropName::Unknown(name) if name.eq_ignore_ascii_case("JSID") => text(prop),
         _ => None,
-    });
+    })
+}
 
-    let uid = component.props.iter().find_map(|prop| match &prop.name {
-        IcalPropName::Kind(IcalPropKind::Uid) => text(prop),
-        _ => None,
-    });
-
-    jsid.or(uid)
-        .unwrap_or_else(|| (collection.len() + 1).to_string())
+/// The key a component states: its `JSID`, else its `UID`.
+pub(super) fn component_key(component: &IcalComponent<'_>) -> Option<String> {
+    jsid(component).or_else(|| {
+        component.props.iter().find_map(|prop| match &prop.name {
+            IcalPropName::Kind(IcalPropKind::Uid) => text(prop),
+            _ => None,
+        })
+    })
 }
 
 /// The `JSID` parameter a property carries, if any.
@@ -662,14 +742,12 @@ fn retired(pointer: &str) -> bool {
 /// Graft the members `JSPROP` properties carried onto a converted object.
 ///
 /// Only a member the conversion did not already write is set, since a pointer
-/// onto an existing one is to be ignored (draft 4.1.2).
+/// onto an existing one is to be ignored (draft 4.1.2); one may reach inside a
+/// member it did write.
 fn graft(object: &mut Map<String, Value>, jsprops: Map<String, Value>) {
     let fresh: Map<String, Value> = jsprops
         .into_iter()
-        .filter(|(pointer, _)| {
-            let head = pointer.split('/').next().unwrap_or(pointer);
-            !object.contains_key(head)
-        })
+        .filter(|(pointer, _)| !patch::holds(object, pointer))
         .collect();
 
     patch::apply(object, &fresh);

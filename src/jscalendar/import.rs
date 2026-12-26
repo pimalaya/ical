@@ -29,6 +29,8 @@ use crate::{
     component::{IcalComponent, IcalComponentKind, IcalComponentName},
     ical::Ical,
     jscalendar::{
+        IcalJscalendarVersion,
+        export::members,
         hatch::{IcalConverted, converted, hatch_of, kept_components, kept_props},
         import::{
             alert::alarm,
@@ -278,8 +280,7 @@ fn entry(entry: &Value, v2: bool, zones: &[IcalTz]) -> Vec<IcalComponent<'static
             continue;
         }
 
-        let mut instance = series.clone();
-        patch::apply(&mut instance, patch);
+        let mut instance = patch::unfold(&series, id, patch);
         instance.remove("recurrenceRule");
         instance.remove("recurrenceRules");
         instance.remove("excludedRecurrenceRules");
@@ -473,7 +474,7 @@ fn component(
             ),
             ("locations", Value::Object(locations)) => {
                 for (key, location) in locations {
-                    match self::location(hatch, component, key, location) {
+                    match self::location(hatch, component, key, location, v2) {
                         Ok(prop) => props.push(prop),
                         Err(nested) => components.push(nested),
                     }
@@ -638,10 +639,88 @@ fn component(
             .map(IcalComponent::into_owned),
     );
 
-    IcalComponent {
+    let mut component = IcalComponent {
         name: IcalComponentName::Kind(name),
         props,
         components,
+    };
+
+    if COLLECTIONS
+        .iter()
+        .any(|member| object.contains_key(*member))
+    {
+        let version = match v2 {
+            true => IcalJscalendarVersion::V2_0,
+            false => IcalJscalendarVersion::V1_0,
+        };
+
+        let told = members(&component, task, version, zones);
+        component.props.extend(untold(object, &told, v2));
+    }
+
+    component
+}
+
+/// The members of an entry whose elements each convert to a line or component
+/// of their own.
+const COLLECTIONS: [&str; 6] = [
+    "alerts",
+    "links",
+    "locations",
+    "participants",
+    "relatedTo",
+    "virtualLocations",
+];
+
+/// What the component of an entry does not tell of its collections, as the
+/// `JSPROP`s giving it back (draft 4.1.2): `told` is what it does tell, read
+/// from the component itself, so no mapping has a loss to declare.
+fn untold(
+    object: &Map<String, Value>,
+    told: &Map<String, Value>,
+    v2: bool,
+) -> Vec<IcalProp<'static>> {
+    let mut props = Vec::new();
+
+    for member in COLLECTIONS {
+        let object = object.get(member).and_then(Value::as_object);
+        let told = told.get(member).and_then(Value::as_object);
+
+        if let (Some(object), Some(told)) = (object, told) {
+            missing(&mut props, member, object, told, v2);
+        }
+    }
+
+    props
+}
+
+/// The members `object` holds and `told` does not, under one pointer prefix.
+fn missing(
+    props: &mut Vec<IcalProp<'static>>,
+    prefix: &str,
+    object: &Map<String, Value>,
+    told: &Map<String, Value>,
+    v2: bool,
+) {
+    // NOTE: A 2.0 ROLE is the first of these a Participant holds (bis draft
+    // 3.4.6), the others saying nothing more.
+    let outranked = |key: &str| {
+        v2 && prefix.ends_with("/roles") && ["required", "optional", "informational"].contains(&key)
+    };
+
+    for (key, value) in object {
+        // NOTE: The type is implied, and a hatch holds iCalendar already.
+        if key == "@type" || key == "iCalendar" || outranked(key) {
+            continue;
+        }
+
+        match (value, told.get(key)) {
+            (_, None) => props.push(jsprop(&patch::join(prefix, key), value)),
+            (Value::Object(object), Some(Value::Object(told))) => {
+                missing(props, &patch::join(prefix, key), object, told, v2)
+            }
+            _ => {}
+        }
     }
 }
 
@@ -721,6 +800,21 @@ pub(super) fn keyed(mut prop: IcalProp<'static>, key: &str) -> IcalProp<'static>
     });
 
     prop
+}
+
+/// The `JSID` property naming the key a component converts back from (draft
+/// 4.1.1), unless the `UID` its hatch kept does already (2.2.2).
+pub(super) fn jsid(kept: &[IcalProp<'_>], key: &str) -> Option<IcalProp<'static>> {
+    let named = kept.iter().any(|prop| {
+        prop.name.eq_ignore_ascii_case("UID")
+            && matches!(&prop.value, IcalValue::Text(text) if text.0 == key)
+    });
+
+    (!named).then(|| IcalProp {
+        name: IcalPropName::Unknown(Cow::Owned("JSID".to_owned())),
+        params: Vec::new(),
+        value: IcalValue::Text(IcalText(Cow::Owned(key.to_owned()))),
+    })
 }
 
 /// The record a hatch holds for a member, or the property the mapping assumes.

@@ -580,3 +580,143 @@ fn converts_the_whole_corpus_to_a_stable_two_point_zero_group() {
 
     assert_eq!(converted, 186);
 }
+
+#[test]
+fn keeps_the_roles_two_point_zero_does_not_define() {
+    let participant = |address: &str, roles: Value| {
+        json!({
+            "@type": "Participant",
+            "calendarAddress": address,
+            "roles": roles,
+        })
+    };
+    let event = json!({
+        "@type": "Event",
+        "uid": "roles",
+        "start": "2026-02-02T09:30:00",
+        "organizerCalendarAddress": "mailto:ada@example.com",
+        "participants": {
+            "a": participant("mailto:ada@example.com", json!({"owner": true, "attendee": true})),
+            "b": participant("mailto:bob@example.com", json!({"attendee": true})),
+            "c": participant("mailto:cy@example.com", json!({"attendee": true, "optional": true})),
+            "d": participant("mailto:dee@example.com", json!({"owner": true, "chair": true})),
+            "e": participant("mailto:eve@example.com", json!({"example.com:scribe": true})),
+        },
+    });
+
+    let ical = Ical::from_jscalendar(&event).expect("a readable Event");
+    let group = ical.to_jscalendar_as(IcalJscalendarVersion::V2_0);
+
+    assert_eq!(
+        group["entries"][0]["participants"], event["participants"],
+        "{ical}"
+    );
+}
+
+#[test]
+fn leaves_out_a_role_another_one_outranks() {
+    let event = json!({
+        "@type": "Event",
+        "uid": "outranked",
+        "start": "2026-02-02T09:30:00",
+        "participants": {"a": {
+            "calendarAddress": "mailto:ada@example.com",
+            "roles": {"chair": true, "required": true},
+        }},
+    });
+
+    let back = read(&event);
+
+    assert!(back.contains("ROLE=CHAIR"), "{back}");
+    assert!(!back.contains("JSPROP"), "{back}");
+}
+
+#[test]
+fn reads_an_override_as_stalwart_writes_it() {
+    let event = json!({
+        "@type": "Event",
+        "uid": "bare",
+        "title": "Planning",
+        "start": "2026-02-02T09:30:00",
+        "timeZone": "Europe/Paris",
+        "duration": "PT45M",
+        "recurrenceRule": {"@type": "RecurrenceRule", "frequency": "weekly", "count": 5},
+        "recurrenceOverrides": {
+            "2026-02-09T09:30:00": {"title": "Retro", "updated": "2026-12-26T09:06:45Z"},
+        },
+    });
+
+    let back = lines(&read(&event));
+
+    for line in [
+        "SUMMARY:Retro",
+        "DTSTART;TZID=Europe/Paris:20260202T093000",
+        "RECURRENCE-ID;TZID=Europe/Paris:20260209T093000",
+        "DTSTART;TZID=Europe/Paris:20260209T093000",
+    ] {
+        assert!(
+            back.contains(&line.to_owned()),
+            "missing `{line}` in {back:#?}"
+        );
+    }
+}
+
+#[test]
+fn keeps_every_participant_an_organizer_is_not_the_first_of() {
+    let event = json!({
+        "@type": "Event",
+        "uid": "second",
+        "start": "2026-02-02T09:30:00",
+        "organizerCalendarAddress": "mailto:ada@example.com",
+        "participants": {
+            "1": {
+                "@type": "Participant",
+                "calendarAddress": "mailto:bob@example.com",
+                "roles": {"required": true},
+            },
+            "2": {
+                "@type": "Participant",
+                "calendarAddress": "mailto:ada@example.com",
+                "roles": {"owner": true, "required": true},
+                "participationStatus": "accepted",
+                "scheduleAgent": "client",
+                "language": "fr",
+                "links": {"photo": {"@type": "Link", "href": "https://example.com/ada"}},
+            },
+        },
+        "locations": {"hq": {
+            "@type": "Location",
+            "name": "HQ",
+            "description": "Third floor",
+            "coordinates": "geo:48.85,2.35",
+        }},
+        "mainLocationId": "hq",
+    });
+
+    let ical = Ical::from_jscalendar(&event).expect("a readable Event");
+    let group = ical.to_jscalendar_as(IcalJscalendarVersion::V2_0);
+    let mut entry = group["entries"][0].clone();
+    entry["locations"]["hq"]
+        .as_object_mut()
+        .expect("a Location")
+        .remove("iCalendar");
+
+    for member in ["participants", "locations", "mainLocationId"] {
+        assert_eq!(entry[member], event[member], "`{member}` in:\n{ical}");
+    }
+
+    let again = Ical::from_jscalendar(&group).expect("a readable Group");
+    let line = again
+        .to_string()
+        .replace("\r\n ", "")
+        .lines()
+        .find(|line| line.starts_with("ATTENDEE") && line.contains("ada"))
+        .expect("the ATTENDEE of the organizer")
+        .to_owned();
+    assert_eq!(line.matches("SCHEDULE-AGENT").count(), 1, "{line}");
+    assert_eq!(
+        again.to_jscalendar_as(IcalJscalendarVersion::V2_0),
+        group,
+        "a second pass changes nothing"
+    );
+}

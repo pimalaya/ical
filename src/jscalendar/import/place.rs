@@ -16,7 +16,7 @@ use crate::{
     component::{IcalComponent, IcalComponentKind, IcalComponentName},
     jscalendar::{
         hatch::{hatch_of, kept_components, kept_props},
-        import::{keyed, keys, named, plain, text_prop},
+        import::{jsid, keyed, keys, named, plain, text_prop},
     },
     param::IcalParam,
     prop::{IcalProp, IcalPropKind},
@@ -79,22 +79,31 @@ pub(super) fn link(
 
 /// A Location as a `LOCATION` or `GEO` property, or as the `VLOCATION`
 /// component it came from when it says more than one property can carry.
+///
+/// 2.0 reserves the description (bis draft A.2.2.4), so read as `v2` it is no
+/// reason for a component.
 pub(super) fn location(
     hatch: Option<&Map<String, Value>>,
     component: &str,
     key: &str,
     location: &Value,
+    v2: bool,
 ) -> Result<IcalProp<'static>, IcalComponent<'static>> {
     let name = location.get("name").and_then(Value::as_str);
     let coordinates = location.get("coordinates").and_then(Value::as_str);
+    let description = location
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|_| !v2);
+
     // NOTE: A Location carrying a hatch came from a VLOCATION, which is where
     // the hatch goes back to (conversion draft 3.5).
-    let described = location.get("description").is_some()
+    let described = description.is_some()
         || location.get("locationTypes").is_some()
         || location.get("iCalendar").is_some();
 
     if described || (name.is_some() && coordinates.is_some()) {
-        return Err(vlocation(location, name, coordinates));
+        return Err(vlocation(key, location, name, description, coordinates));
     }
 
     if let Some(coordinates) = coordinates {
@@ -126,8 +135,10 @@ pub(super) fn location(
 
 /// A Location that says more than a `LOCATION` line can, as a `VLOCATION`.
 pub(super) fn vlocation(
+    key: &str,
     location: &Value,
     name: Option<&str>,
+    description: Option<&str>,
     coordinates: Option<&str>,
 ) -> IcalComponent<'static> {
     let mut props = Vec::new();
@@ -136,7 +147,7 @@ pub(super) fn vlocation(
         props.push(plain(IcalPropKind::Name, name.to_owned()));
     }
 
-    if let Some(description) = location.get("description").and_then(Value::as_str) {
+    if let Some(description) = description {
         props.push(plain(IcalPropKind::Description, description.to_owned()));
     }
 
@@ -155,12 +166,10 @@ pub(super) fn vlocation(
     }
 
     let hatch = location.as_object().and_then(hatch_of);
-
-    props.extend(
-        kept_props(hatch, IcalVersion::V2_0)
-            .into_iter()
-            .map(IcalProp::into_owned),
-    );
+    let kept = kept_props(hatch, IcalVersion::V2_0);
+    let jsid = jsid(&kept, key);
+    props.extend(kept.into_iter().map(IcalProp::into_owned));
+    props.extend(jsid);
 
     IcalComponent {
         name: IcalComponentName::Kind(IcalComponentKind::VLocation),

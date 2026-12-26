@@ -13,7 +13,8 @@
 //! An `RRULE`'s `UNTIL` is stated in UTC whenever `DTSTART` is, but RFC 8984
 //! states it in the object's own time zone: it is told on the `VTIMEZONE` the
 //! calendar defines for that zone, else on the database's behind the `tzdb`
-//! feature, else its wall-clock digits are carried across unshifted.
+//! feature, else its wall-clock digits are carried across unshifted. An
+//! occurrence named in another zone than its series is told the same way.
 
 use alloc::{borrow::ToOwned, format, string::String};
 
@@ -24,7 +25,7 @@ use crate::{
     jscalendar::{
         IcalJscalendarVersion,
         export::{Builder, list, param, text},
-        until_zone,
+        local,
     },
     param::IcalParamKind,
     prop::IcalProp,
@@ -142,7 +143,8 @@ impl Builder<'_> {
     }
 
     /// `RDATE` adds occurrences and `EXDATE` removes them, both as entries in
-    /// `recurrenceOverrides` (draft 2.3.20, 2.3.33).
+    /// `recurrenceOverrides` (draft 2.3.20, 2.3.33), named on the clock of the
+    /// series.
     pub(super) fn dates(&mut self, prop: &IcalProp<'_>, excluded: bool) {
         let mut converted = false;
 
@@ -154,6 +156,9 @@ impl Builder<'_> {
             let Some(id) = local_text(start, matches!(prop.value, IcalValue::Date(_))) else {
                 continue;
             };
+
+            let zone = zone_of(prop, start);
+            let id = local::told(&id, zone.as_deref(), self.zone.as_deref(), self.zones);
 
             let patch = match excluded {
                 true => json!({"excluded": true}),
@@ -214,11 +219,14 @@ pub(super) fn local_text(text: &str, date_only: bool) -> Option<String> {
 
 /// The time zone a temporal property references (draft 2.1.4).
 pub(super) fn zone(prop: &IcalProp<'_>) -> Option<String> {
+    zone_of(prop, &text(prop).unwrap_or_default())
+}
+
+/// The time zone one value of a temporal property is stated in.
+fn zone_of(prop: &IcalProp<'_>, text: &str) -> Option<String> {
     if let Some(zone) = param(prop, IcalParamKind::TzId) {
         return Some(zone.into_owned());
     }
-
-    let text = text(prop)?;
 
     // NOTE: A trailing Z is the only other zone iCalendar states inline; a
     // floating value states none, and JSCalendar spells that as no member.
@@ -231,14 +239,9 @@ pub(super) fn zone(prop: &IcalProp<'_>) -> Option<String> {
 /// The duration between two JSCalendar date-times, in the iCalendar spelling
 /// JSCalendar borrows for its `duration` member.
 pub(super) fn span(start: &str, end: &str) -> Option<String> {
-    let start = IcalRecurDateTime::parse(&start.replace(['-', ':'], "")).ok()?;
-    let end = IcalRecurDateTime::parse(&end.replace(['-', ':'], "")).ok()?;
+    let seconds = local::parse(end)?.seconds() - local::parse(start)?.seconds();
 
-    Some(
-        IcalDuration::from_seconds(end.seconds() - start.seconds())
-            .0
-            .into_owned(),
-    )
+    Some(IcalDuration::from_seconds(seconds).0.into_owned())
 }
 
 /// A `RECUR` value as a RecurrenceRule object (draft 2.3.36).
@@ -272,7 +275,7 @@ pub(super) fn rule_to_json(text: &str, zone: Option<&str>, zones: &[IcalTz]) -> 
                 let year = IcalRecurDateTime::parse(value).map(|until| until.year);
                 let value = match (zone, year) {
                     (Some(id), Ok(year)) if value.ends_with(['Z', 'z']) => {
-                        until_zone(zones, id, year)
+                        local::zone(zones, id, year)
                             .map_or_else(|| value.to_owned(), |zone| zone.told(value))
                     }
                     _ => value.to_owned(),

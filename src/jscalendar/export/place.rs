@@ -12,7 +12,7 @@ use crate::{
     component::IcalComponent,
     jscalendar::{
         IcalJscalendarVersion,
-        export::{Builder, component_key, key, list, param, set, text, values},
+        export::{Builder, component_key, jsid_param, list, param, set, text, values},
         hatch::IcalHatch,
     },
     param::IcalParamKind,
@@ -27,7 +27,9 @@ impl Builder<'_> {
             return self.hatch.keep(prop);
         };
 
-        let key = key(&self.locations, prop);
+        let key = self
+            .keys
+            .take("locations", &self.locations, jsid_param(prop));
         let mut object = Map::new();
         object.insert("@type".to_owned(), Value::String("Location".to_owned()));
         object.insert("name".to_owned(), Value::String(name));
@@ -43,7 +45,9 @@ impl Builder<'_> {
             return self.hatch.keep(prop);
         };
 
-        let key = key(&self.locations, prop);
+        let key = self
+            .keys
+            .take("locations", &self.locations, jsid_param(prop));
         let mut object = Map::new();
         object.insert("@type".to_owned(), Value::String("Location".to_owned()));
         object.insert(
@@ -62,7 +66,11 @@ impl Builder<'_> {
             return self.hatch.keep(prop);
         };
 
-        let key = key(&self.virtual_locations, prop);
+        let key = self.keys.take(
+            "virtualLocations",
+            &self.virtual_locations,
+            jsid_param(prop),
+        );
         let mut object = Map::new();
         object.insert(
             "@type".to_owned(),
@@ -103,7 +111,7 @@ impl Builder<'_> {
             return self.hatch.keep(prop);
         };
 
-        let key = key(&self.links, prop);
+        let key = self.keys.take("links", &self.links, jsid_param(prop));
         let mut object = Map::new();
         object.insert("@type".to_owned(), Value::String("Link".to_owned()));
         object.insert("href".to_owned(), Value::String(href));
@@ -203,7 +211,9 @@ impl Builder<'_> {
             object.insert("iCalendar".to_owned(), hatch);
         }
 
-        let key = component_key(&self.locations, component);
+        let key = self
+            .keys
+            .take("locations", &self.locations, component_key(component));
         self.locations.insert(key, Value::Object(object));
     }
 }

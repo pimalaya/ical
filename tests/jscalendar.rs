@@ -824,3 +824,358 @@ fn keeps_the_until_of_an_all_day_series_a_date() {
     );
     assert_eq!(again(&group), group);
 }
+
+/// A weekly Event in Paris with these overrides and participants.
+fn weekly(overrides: Value, participants: Value) -> Value {
+    json!({
+        "@type": "Event",
+        "uid": "15",
+        "title": "Planning",
+        "start": "2026-02-02T09:30:00",
+        "timeZone": "Europe/Paris",
+        "duration": "PT45M",
+        "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly"}],
+        "recurrenceOverrides": overrides,
+        "participants": participants,
+    })
+}
+
+/// The lines of the component of `ics` holding `line`.
+fn component<'a>(ics: &'a str, line: &str) -> Vec<&'a str> {
+    ics.split("BEGIN:VEVENT\r\n")
+        .map(|component| component.split("\r\n").collect::<Vec<_>>())
+        .find(|lines| lines.contains(&line))
+        .unwrap_or_else(|| panic!("no component holds `{line}` in:\n{ics}"))
+}
+
+#[test]
+fn starts_an_override_naming_no_start_at_its_recurrence_id() {
+    let event = weekly(
+        json!({"2026-02-09T09:30:00": {"title": "Retro"}}),
+        json!({}),
+    );
+
+    let ics = back(&event);
+    let retro = component(&ics, "SUMMARY:Retro");
+
+    assert!(
+        retro.contains(&"RECURRENCE-ID;TZID=Europe/Paris:20260209T093000"),
+        "{ics}"
+    );
+    assert!(
+        retro.contains(&"DTSTART;TZID=Europe/Paris:20260209T093000"),
+        "{ics}"
+    );
+}
+
+#[test]
+fn ends_an_override_naming_no_start_after_its_recurrence_id() {
+    let mut event = weekly(
+        json!({"2026-02-09T09:30:00": {"title": "Retro"}}),
+        json!({}),
+    );
+    event["iCalendar"] = json!({
+        "@type": "ICalComponent",
+        "name": "vevent",
+        "convertedProperties": {"duration": {"@type": "ICalProperty", "name": "dtend"}},
+    });
+
+    let ics = back(&event);
+
+    assert!(
+        component(&ics, "SUMMARY:Retro").contains(&"DTEND;TZID=Europe/Paris:20260209T101500"),
+        "{ics}"
+    );
+}
+
+#[test]
+fn keeps_an_override_moved_onto_the_start_of_its_series() {
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+               BEGIN:VEVENT\r\nUID:15\r\nDTSTART;TZID=Europe/Paris:20260202T093000\r\n\
+               SUMMARY:Planning\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n\
+               BEGIN:VEVENT\r\nUID:15\r\nRECURRENCE-ID;TZID=Europe/Paris:20260209T093000\r\n\
+               DTSTART;TZID=Europe/Paris:20260202T093000\r\nSUMMARY:Retro\r\nEND:VEVENT\r\n\
+               END:VCALENDAR\r\n";
+    let group = group(ics);
+
+    assert_eq!(
+        entry(&group, "recurrenceOverrides"),
+        json!({"2026-02-09T09:30:00": {"start": "2026-02-02T09:30:00", "title": "Retro"}})
+    );
+
+    let back = back(&group);
+    assert!(
+        component(&back, "SUMMARY:Retro").contains(&"DTSTART;TZID=Europe/Paris:20260202T093000"),
+        "{back}"
+    );
+    assert_eq!(again(&group), group);
+}
+
+#[test]
+fn moves_the_due_date_of_a_task_occurrence() {
+    let task = |start: Value| {
+        let mut task = json!({
+            "@type": "Task",
+            "uid": "16",
+            "title": "Report",
+            "due": "2026-02-02T17:00:00",
+            "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly"}],
+        });
+        if !start.is_null() {
+            task["start"] = start;
+        }
+        task
+    };
+
+    let mut due = task(Value::Null);
+    due["recurrenceOverrides"] = json!({"2026-02-09T17:00:00": {"title": "Final report"}});
+    let ics = back(&due);
+    assert!(
+        ics.contains("SUMMARY:Final report") && ics.contains("DUE:20260209T170000\r\n"),
+        "{ics}"
+    );
+
+    let mut both = task(json!("2026-02-02T09:00:00"));
+    both["recurrenceOverrides"] = json!({"2026-02-09T09:00:00": {"title": "Final report"}});
+    let ics = back(&both);
+    assert!(
+        ics.contains("DTSTART:20260209T090000\r\n") && ics.contains("DUE:20260209T170000\r\n"),
+        "{ics}"
+    );
+
+    let group = group(&ics);
+    assert_eq!(
+        entry(&group, "recurrenceOverrides"),
+        json!({"2026-02-09T09:00:00": {
+            "start": "2026-02-09T09:00:00",
+            "due": "2026-02-09T17:00:00",
+            "title": "Final report",
+        }})
+    );
+    assert_eq!(again(&group), group);
+}
+
+#[cfg(feature = "tzdb")]
+#[test]
+fn names_an_occurrence_on_the_clock_of_its_series() {
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+               BEGIN:VEVENT\r\nUID:15\r\n\
+               EXDATE:20260216T083000Z\r\n\
+               RDATE;TZID=Europe/London:20260218T083000\r\n\
+               DTSTART;TZID=Europe/Paris:20260202T093000\r\n\
+               SUMMARY:Planning\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n\
+               BEGIN:VEVENT\r\nUID:15\r\nRECURRENCE-ID:20260209T083000Z\r\n\
+               DTSTART:20260209T093000Z\r\nSUMMARY:Planning\r\nEND:VEVENT\r\n\
+               END:VCALENDAR\r\n";
+    let group = group(ics);
+
+    let overrides = entry(&group, "recurrenceOverrides");
+    let ids: Vec<&String> = overrides.as_object().expect("overrides").keys().collect();
+    assert_eq!(
+        ids,
+        [
+            "2026-02-09T09:30:00",
+            "2026-02-16T09:30:00",
+            "2026-02-18T09:30:00"
+        ]
+    );
+    assert_eq!(
+        overrides["2026-02-16T09:30:00"],
+        json!({"excluded": true}),
+        "{group:#}"
+    );
+
+    let back = back(&group);
+    for line in [
+        "EXDATE;TZID=Europe/Paris:20260216T093000\r\n",
+        "RDATE;TZID=Europe/Paris:20260218T093000\r\n",
+        "RECURRENCE-ID;TZID=Europe/Paris:20260209T093000\r\n",
+        "DTSTART:20260209T093000Z\r\n",
+    ] {
+        assert!(back.contains(line), "missing `{line}` in:\n{back}");
+    }
+    assert_eq!(again(&group), group);
+}
+
+#[test]
+fn keeps_the_roles_a_line_does_not_tell() {
+    let participant = |roles: Value| {
+        json!({
+            "@type": "Participant",
+            "sendTo": {"imip": "mailto:ada@example.com"},
+            "roles": roles,
+        })
+    };
+
+    for roles in [
+        json!({"attendee": true}),
+        json!({"attendee": true, "optional": true}),
+        json!({"informational": true}),
+        json!({"attendee": true, "informational": true}),
+        json!({"attendee": true, "example.com:scribe": true}),
+        json!({"owner": true}),
+        json!({"owner": true, "attendee": true, "chair": true}),
+    ] {
+        let mut event = weekly(json!({}), json!({"a/1": participant(roles.clone())}));
+        event
+            .as_object_mut()
+            .expect("an object")
+            .remove("recurrenceOverrides");
+
+        let group = Ical::from_jscalendar(&event)
+            .expect("a readable Event")
+            .to_jscalendar();
+        assert_eq!(
+            entry(&group, "participants")["a/1"]["roles"],
+            roles,
+            "{group:#}"
+        );
+        assert_eq!(again(&group), group);
+    }
+}
+
+#[test]
+fn sets_a_member_inside_one_the_conversion_wrote() {
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:15\r\n\
+               DTSTART:20260202T093000Z\r\n\
+               ATTACH;JSID=doc:https://example.com/doc\r\n\
+               JSPROP;JSPTR=\"links/doc/example.com:foo\":\"bar\"\r\n\
+               JSPROP;JSPTR=\"links/doc/href\":\"https://example.com/other\"\r\n\
+               END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let group = group(ics);
+
+    let link = &entry(&group, "links")["doc"];
+    assert_eq!(link["example.com:foo"], json!("bar"));
+    assert_eq!(link["href"], json!("https://example.com/doc"));
+}
+
+#[test]
+fn keeps_every_member_of_what_an_event_collects() {
+    let link = json!({
+        "@type": "Link",
+        "href": "https://example.com/plan",
+        "contentType": "application/pdf",
+        "size": 4096,
+        "rel": "enclosure",
+        "title": "Plan, v2",
+        "example.com:pages": [1, 2],
+    });
+    let event = json!({
+        "@type": "Event",
+        "uid": "15",
+        "start": "2026-02-02T09:30:00",
+        "links": {"plan": link},
+        "locations": {
+            "2": {
+                "@type": "Location",
+                "name": "HQ",
+                "description": "Third floor",
+                "coordinates": "geo:48.85,2.35",
+                "locationTypes": {"office": true},
+                "relativeTo": "start",
+                "timeZone": "Europe/Paris",
+                "links": {"map": link},
+            },
+            "a/b": {"@type": "Location", "name": "Annex", "relativeTo": "end"},
+        },
+        "virtualLocations": {"call": {
+            "@type": "VirtualLocation",
+            "uri": "https://example.com/call",
+            "name": "Call",
+            "description": "Code 1234",
+            "features": {"audio": true, "video": true},
+        }},
+        "participants": {"3": {
+            "@type": "Participant",
+            "name": "Ada",
+            "email": "ada@example.com",
+            "description": "Speaks first\nand last",
+            "sendTo": {"imip": "mailto:ada@example.com", "web": "https://example.com/reply"},
+            "kind": "individual",
+            "roles": {"attendee": true, "example.com:scribe": true},
+            "locationId": "2",
+            "language": "fr",
+            "participationStatus": "accepted",
+            "participationComment": "Late",
+            "expectReply": true,
+            "scheduleAgent": "client",
+            "scheduleForceSend": true,
+            "scheduleSequence": 3,
+            "scheduleStatus": ["2.0", "1.1"],
+            "scheduleUpdated": "2026-01-01T00:00:00Z",
+            "invitedBy": "4",
+            "memberOf": {"mailto:team@example.com": true},
+            "links": {"photo": link},
+        }},
+        "alerts": {"soon": {
+            "@type": "Alert",
+            "trigger": {"@type": "OffsetTrigger", "offset": "-PT5M"},
+            "action": "display",
+            "relatedTo": {"late": {"@type": "Relation", "relation": {"parent": true}}},
+        }},
+        "relatedTo": {"16": {
+            "@type": "Relation",
+            "relation": {"child": true, "next": true},
+        }},
+    });
+
+    let ics = back(&event);
+    let group = group(&ics);
+
+    for member in event.as_object().expect("an object").keys() {
+        let mut held = entry(&group, member);
+
+        // NOTE: A Location that was a component says so in a hatch of its own.
+        if member == "locations" {
+            held["2"].as_object_mut().expect("HQ").remove("iCalendar");
+        }
+
+        assert_eq!(held, event[member], "`{member}` in:\n{ics}");
+    }
+    assert_eq!(again(&group), group);
+}
+
+#[test]
+fn gives_no_two_elements_one_key() {
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:15\r\n\
+               DTSTART:20260202T093000Z\r\n\
+               ATTENDEE;JSID=2:mailto:ada@example.com\r\n\
+               ATTENDEE:mailto:bob@example.com\r\n\
+               ATTENDEE:mailto:cy@example.com\r\n\
+               ATTENDEE;JSID=1:mailto:dee@example.com\r\n\
+               ATTENDEE;JSID=2:mailto:eve@example.com\r\n\
+               JSPROP;JSPTR=\"participants/4/email\":\"fay@example.org\"\r\n\
+               BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
+               BEGIN:VALARM\r\nJSID:1\r\nACTION:DISPLAY\r\nTRIGGER:-PT9M\r\nEND:VALARM\r\n\
+               END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let group = group(ics);
+
+    let participants = entry(&group, "participants");
+    let addresses: Vec<(&String, &Value)> = participants
+        .as_object()
+        .expect("participants")
+        .iter()
+        .map(|(key, participant)| (key, &participant["sendTo"]["imip"]))
+        .collect();
+    assert_eq!(
+        addresses,
+        [
+            (&"1".to_owned(), &json!("mailto:dee@example.com")),
+            (&"2".to_owned(), &json!("mailto:ada@example.com")),
+            (&"3".to_owned(), &json!("mailto:bob@example.com")),
+            (&"5".to_owned(), &json!("mailto:cy@example.com")),
+            (&"6".to_owned(), &json!("mailto:eve@example.com")),
+        ],
+        "a JSID holds its key, and no position takes one a JSID or a JSPTR names"
+    );
+
+    let alerts = entry(&group, "alerts");
+    let offsets: Vec<&Value> = alerts
+        .as_object()
+        .expect("alerts")
+        .values()
+        .map(|alert| &alert["trigger"]["offset"])
+        .collect();
+    assert_eq!(offsets, [&json!("-PT9M"), &json!("-PT5M")], "{alerts}");
+    assert_eq!(again(&group), group);
+}

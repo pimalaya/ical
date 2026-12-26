@@ -78,7 +78,9 @@ impl Builder<'_> {
             alert.insert("iCalendar".to_owned(), hatch);
         }
 
-        let key = component_key(&self.alerts, component);
+        let key = self
+            .keys
+            .take("alerts", &self.alerts, component_key(component));
         self.alerts.insert(key, Value::Object(alert));
     }
 }

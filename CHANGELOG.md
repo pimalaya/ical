@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed an override naming no `start` being read from JSCalendar at the start of its series: it starts at its recurrence id, its end or due date with it. An occurrence moved onto the start of its series now says so.
+- Fixed an `EXDATE`, `RDATE` or `RECURRENCE-ID` stated in UTC, or in another zone than its series, naming another occurrence in JSCalendar: it is told on the clock of the series, as `UNTIL` is.
+- Fixed two participants, locations, links or alarms sharing a JSCalendar key, the second replacing the first: a line with no `JSID` beside ones that carry it, a `JSID` stated twice, or a 2.0 organizer that is not the first participant.
+- Fixed what an `ATTENDEE`, `ORGANIZER`, `LOCATION`, `VLOCATION`, `CONFERENCE`, `ATTACH`, `VALARM` or `RELATED-TO` has no word for being lost from JSCalendar, such as the roles of a participant, its `locationId` or the `size` of a link: each member rides a `JSPROP` and comes back.
+- Fixed a `JSPROP` pointing inside a member the conversion wrote being ignored, and the key of a location or participant that converts to a component being lost.
+
 ## [0.7.3] - 2026-11-20
 
 ### Added
