@@ -36,7 +36,10 @@
 //! and the parent's `STATUS` is not looked at. What to skip is the consumer's
 //! choice.
 
+use core::iter;
+
 use alloc::{
+    collections::BTreeSet,
     string::{String, ToString},
     vec::Vec,
 };
@@ -48,9 +51,10 @@ use crate::{
     recur::{
         IcalRecurDateTime,
         instant::{IcalRecurInstant, IcalRecurTimeline},
-        set::{IcalRecurOverride, IcalRecurZone, has, text_of, uid_of},
+        set::{IcalRecurOverride, IcalRecurZone, has, read_uid, text_of},
+        spend,
     },
-    tz::IcalTz,
+    tz::{IcalTz, IcalTzTransitions, Zones},
     value::IcalValue,
 };
 
@@ -60,6 +64,10 @@ const DAY: i64 = 86_400;
 /// The widening of a walk beyond the furthest trigger, covering what a
 /// transition adds to a nominal day.
 const SLACK: i64 = 2 * DAY;
+
+/// What listing one firing costs, in steps, its texts aside: a hundred bytes
+/// held where a step is worth a few.
+const FIRING: u64 = 16;
 
 /// One firing of an alarm.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +129,7 @@ pub enum IcalAlarmProblemKind {
 #[derive(Clone, Debug)]
 pub struct IcalAlarms {
     timeline: IcalRecurTimeline,
+    /// The zones its anchors and its absolute triggers are told on.
     zones: Vec<IcalTz>,
     /// Whether the series does not recur.
     single: bool,
@@ -134,83 +143,163 @@ impl IcalAlarms {
     /// Read the alarms of one `UID` among a calendar's components, every time
     /// resolved through `zones`, the first zone of a name winning.
     pub fn of_uid(components: &[IcalComponent<'_>], uid: &str, zones: &[IcalTz]) -> Self {
-        let timeline = IcalRecurTimeline::of_uid(components, uid, zones);
-        let set = timeline.set();
+        let mut steps = u64::MAX;
+        Self::read(components, uid, zones, &mut steps)
+    }
 
-        let ours = || {
-            components
-                .iter()
-                .filter(move |component| uid_of(component) == Some(uid))
-        };
+    /// [`of_uid`](Self::of_uid) within `steps`, lowered by what the reading
+    /// takes, `None` once none is left (see the
+    /// [recurrence](crate::recur) header).
+    pub fn of_uid_within(
+        components: &[IcalComponent<'_>],
+        uid: &str,
+        zones: &[IcalTz],
+        steps: &mut u64,
+    ) -> Option<Self> {
+        let alarms = Self::read(components, uid, zones, steps);
+        (*steps > 0).then_some(alarms)
+    }
 
+    /// What both readings are, stopping short once no step is left.
+    fn read(
+        components: &[IcalComponent<'_>],
+        uid: &str,
+        zones: &[IcalTz],
+        steps: &mut u64,
+    ) -> Self {
+        let mut held = Zones::of(zones, steps);
+        let (first, set, overs) = read_uid(components, uid, &mut held, steps);
         let mut problems = Vec::new();
 
-        let series = ours()
-            .rfind(|component| !has(component, IcalPropKind::RecurrenceId))
-            .map(|component| Holder::of_component(component, None, &mut problems))
-            .unwrap_or_default();
+        let mut holder = |place: usize, over: Option<&IcalRecurOverride>| Holder {
+            place: Some(place),
+            this_and_future: over.is_some_and(|over| over.this_and_future),
+            ..Holder::of_component(&components[place], over.map(|over| over.id), &mut problems)
+        };
 
-        let mut overrides: Vec<Holder> = ours()
-            .filter(|component| has(component, IcalPropKind::RecurrenceId))
-            .filter_map(|component| {
-                let over = IcalRecurOverride::of_component(component, &set.zone, zones)?;
-                let mut holder = Holder::of_component(component, Some(over.id), &mut problems);
-                holder.this_and_future = over.this_and_future;
-                Some(holder)
-            })
+        let series = first.map(|place| holder(place, None)).unwrap_or_default();
+        let overrides: Vec<Holder> = overs
+            .iter()
+            .map(|(over, place)| holder(*place, Some(over)))
             .collect();
 
-        // NOTE: Stable, so of two overrides naming one instance the first
-        // listed wins, as it does on the timeline.
-        overrides.sort_by_key(|holder| holder.id);
-
         let single = set.rules.is_empty() && set.dates.is_empty() && overrides.is_empty();
+        let timeline =
+            IcalRecurTimeline::of_series(components, first, set, overs, &mut held, steps);
+
+        let mut named: BTreeSet<&str> = iter::once(&series)
+            .chain(&overrides)
+            .flat_map(Holder::zones)
+            .collect();
+
+        let zones: Vec<IcalTz> = zones
+            .iter()
+            .filter(|zone| named.remove(zone.id.as_str()))
+            .cloned()
+            .collect();
+
+        spend(steps, zones.iter().map(IcalTz::size).sum());
 
         Self {
             single,
             timeline,
-            zones: zones.to_vec(),
+            zones,
             series,
             overrides,
             problems,
         }
     }
 
-    /// The alarms that fire nothing, or not as written, in the order the
-    /// components list them.
+    /// The alarms that fire nothing, or not as written, those of the series
+    /// first, then those of each override.
     pub fn problems(&self) -> &[IcalAlarmProblem] {
         &self.problems
+    }
+
+    /// Where each occurrence falls, what a relative trigger counts from.
+    pub fn timeline(&self) -> &IcalRecurTimeline {
+        &self.timeline
+    }
+
+    /// Every component whose alarms fire, by the identity of the override it
+    /// is ([`IcalAlarmFiring::over`]), `None` for the series, with its place
+    /// among the components the alarms were read from.
+    pub fn holders(&self) -> impl Iterator<Item = (Option<IcalRecurDateTime>, usize)> + '_ {
+        iter::once(&self.series)
+            .chain(&self.overrides)
+            .filter_map(|holder| Some((holder.id, holder.place?)))
     }
 
     /// Every firing whose instant falls in the window `[from, until)`, in
     /// seconds since the Unix epoch, in time order.
     ///
     /// A floating anchor resolves in `floating` when given, else as if on
-    /// UTC. The list is built whole: a window is what bounds it.
+    /// UTC. The list is built whole: a window is what bounds it, and nothing
+    /// else does, so a calendar nobody vouches for is read through
+    /// [`firings_within`](Self::firings_within).
     pub fn firings(
         &self,
         from: i64,
         until: i64,
         floating: Option<&IcalTz>,
     ) -> Vec<IcalAlarmFiring> {
-        let mut firings = Vec::new();
+        let mut steps = u64::MAX;
 
-        let holders = || core::iter::once(&self.series).chain(&self.overrides);
+        self.resolve(from, until, floating, &mut steps)
+            .into_iter()
+            .map(|(firing, _)| firing)
+            .collect()
+    }
+
+    /// The firings [`firings`](Self::firings) lists, each with the occurrence
+    /// it is counted from, an absolute trigger having none, within `steps`,
+    /// lowered by what the listing takes, `None` once none is left (see the
+    /// [recurrence](crate::recur) header).
+    pub fn firings_within(
+        &self,
+        from: i64,
+        until: i64,
+        floating: Option<&IcalTz>,
+        steps: &mut u64,
+    ) -> Option<Vec<(IcalAlarmFiring, Option<IcalRecurInstant>)>> {
+        let firings = self.resolve(from, until, floating, steps);
+        (*steps > 0).then_some(firings)
+    }
+
+    /// What both listings are, stopping short once no step is left.
+    fn resolve(
+        &self,
+        from: i64,
+        until: i64,
+        floating: Option<&IcalTz>,
+        steps: &mut u64,
+    ) -> Vec<(IcalAlarmFiring, Option<IcalRecurInstant>)> {
+        let mut firings = Vec::new();
+        let mut zones = Zones::of(&self.zones, steps);
+
+        let mut floating = floating.map(|zone| {
+            spend(steps, zone.size());
+            IcalTzTransitions::of_zone(zone.clone())
+        });
+
+        let holders = || iter::once(&self.series).chain(&self.overrides);
 
         for holder in holders() {
             for (index, alarm) in holder.alarms.iter().enumerate() {
                 if let Trigger::Absolute(local, zone) = &alarm.trigger {
-                    let clock = Clock::of(zone, &self.zones, floating);
-                    let instant = clock.instant(*local);
+                    let mut clock = Clock::of(zone, &mut zones, floating.as_mut(), steps);
+                    let instant = clock.instant(*local, steps);
                     alarm.fire(
                         index,
                         holder.id,
                         None,
+                        None,
                         instant,
-                        &clock,
+                        &mut clock,
                         from,
                         until,
                         &mut firings,
+                        steps,
                     );
                 }
             }
@@ -226,9 +315,13 @@ impl IcalAlarms {
         let walk_from = from.saturating_sub(ahead).saturating_sub(SLACK);
         let walk_until = until.saturating_sub(behind).saturating_add(SLACK);
 
-        for instant in self.timeline.expand(walk_from, walk_until) {
+        let mut walk = self.timeline.walk(walk_from, walk_until, steps);
+
+        while let Some(instant) = walk.next_within(steps) {
             let holder = self.holder_of(&instant);
             let occurrence = (!self.single).then_some(instant.id);
+
+            spend(steps, self.overrides.len() as u64 / 8);
 
             for (index, alarm) in holder.alarms.iter().enumerate() {
                 let Trigger::Relative { end, days, seconds } = alarm.trigger else {
@@ -244,24 +337,26 @@ impl IcalAlarms {
                     continue;
                 };
 
-                let clock = Clock::of(zone, &self.zones, floating);
-                let at = clock.reread(at);
-                let fires = clock.add(at, days, seconds);
+                let mut clock = Clock::of(zone, &mut zones, floating.as_mut(), steps);
+                let at = clock.reread(at, steps);
+                let fires = clock.add(at, days, seconds, steps);
 
                 alarm.fire(
                     index,
                     holder.id,
                     occurrence,
+                    Some(instant),
                     fires,
-                    &clock,
+                    &mut clock,
                     from,
                     until,
                     &mut firings,
+                    steps,
                 );
             }
         }
 
-        firings.sort_by(|a, b| {
+        firings.sort_by(|(a, _), (b, _)| {
             (a.instant, a.occurrence, a.over, a.alarm, a.repeat).cmp(&(
                 b.instant,
                 b.occurrence,
@@ -297,6 +392,8 @@ impl IcalAlarms {
 struct Holder {
     /// The override's identity, `None` for the series.
     id: Option<IcalRecurDateTime>,
+    /// Its place among the components read, `None` for a series missing.
+    place: Option<usize>,
     this_and_future: bool,
     /// The clock of the start anchor, `None` when the component has none.
     start: Option<IcalRecurZone>,
@@ -376,11 +473,27 @@ impl Holder {
 
         Self {
             id,
+            place: None,
             this_and_future: false,
             start,
             end,
             alarms,
         }
+    }
+
+    /// The name of every zone an anchor or an absolute trigger is told on.
+    fn zones(&self) -> impl Iterator<Item = &str> {
+        let triggers = self.alarms.iter().filter_map(|alarm| match &alarm.trigger {
+            Trigger::Absolute(_, zone) => Some(zone),
+            _ => None,
+        });
+
+        let zones = self.start.iter().chain(&self.end).chain(triggers);
+
+        zones.filter_map(|zone| match zone {
+            IcalRecurZone::Tz(id) => Some(id.as_str()),
+            _ => None,
+        })
     }
 }
 
@@ -500,25 +613,34 @@ impl Alarm {
     }
 
     /// Push the firings of this alarm from its first instant, those in the
-    /// window `[from, until)`, its repetitions counted on `clock`.
+    /// window `[from, until)`, its repetitions counted on `clock`, each with
+    /// the occurrence it is counted from.
     #[allow(clippy::too_many_arguments)]
     fn fire(
         &self,
         index: usize,
         over: Option<IcalRecurDateTime>,
         occurrence: Option<IcalRecurDateTime>,
+        placed: Option<IcalRecurInstant>,
         first: i64,
-        clock: &Clock<'_>,
+        clock: &mut Clock<'_>,
         from: i64,
         until: i64,
-        firings: &mut Vec<IcalAlarmFiring>,
+        firings: &mut Vec<(IcalAlarmFiring, Option<IcalRecurInstant>)>,
+        steps: &mut u64,
     ) {
         let (count, days, seconds) = self.repeat.unwrap_or((0, 0, 0));
+        let texts = self.uid.iter().chain(&self.action).map(String::len);
+        let cost = FIRING + texts.sum::<usize>() as u64 / 16;
         let mut instant = first;
 
         for repeat in 0..=count {
+            if !spend(steps, 1) {
+                break;
+            }
+
             if repeat > 0 {
-                instant = clock.add(instant, days, seconds);
+                instant = clock.add(instant, days, seconds, steps);
             }
 
             if instant >= until && days >= 0 && seconds >= 0 {
@@ -529,7 +651,11 @@ impl Alarm {
                 continue;
             }
 
-            firings.push(IcalAlarmFiring {
+            if !spend(steps, cost) {
+                break;
+            }
+
+            let firing = IcalAlarmFiring {
                 alarm: index,
                 uid: self.uid.clone(),
                 over,
@@ -538,7 +664,9 @@ impl Alarm {
                 action: self.action.clone(),
                 instant,
                 acknowledged: self.acknowledged,
-            });
+            };
+
+            firings.push((firing, placed));
         }
     }
 }
@@ -550,61 +678,69 @@ enum Clock<'a> {
     /// A floating clock with no zone supplied, read as if on UTC.
     Floating,
     /// A floating clock read in the supplied zone.
-    Supplied(&'a IcalTz),
-    Zone(&'a IcalTz),
+    Supplied(&'a mut IcalTzTransitions),
+    Zone(&'a mut IcalTzTransitions),
 }
 
 impl<'a> Clock<'a> {
-    fn of(zone: &IcalRecurZone, zones: &'a [IcalTz], floating: Option<&'a IcalTz>) -> Self {
-        let floating = || floating.map_or(Self::Floating, Self::Supplied);
+    fn of(
+        zone: &IcalRecurZone,
+        zones: &'a mut Zones<'_>,
+        floating: Option<&'a mut IcalTzTransitions>,
+        steps: &mut u64,
+    ) -> Self {
+        let held = match zone {
+            IcalRecurZone::Utc => return Self::Utc,
+            IcalRecurZone::Floating => None,
+            IcalRecurZone::Tz(id) => zones.get(id, steps),
+        };
 
-        match zone {
-            IcalRecurZone::Utc => Self::Utc,
-            IcalRecurZone::Floating => floating(),
-            IcalRecurZone::Tz(id) => match zones.iter().find(|zone| zone.id == *id) {
-                Some(zone) => Self::Zone(zone),
-                None => floating(),
-            },
+        match (held, floating) {
+            (Some(zone), _) => Self::Zone(zone),
+            (None, Some(zone)) => Self::Supplied(zone),
+            (None, None) => Self::Floating,
         }
     }
 
     /// The instant a written civil time names on this clock (RFC 5545 3.3.5).
-    fn instant(&self, local: IcalRecurDateTime) -> i64 {
+    fn instant(&mut self, local: IcalRecurDateTime, steps: &mut u64) -> i64 {
         match self {
             Self::Utc | Self::Floating => local.seconds(),
-            Self::Supplied(zone) | Self::Zone(zone) => zone.resolve(local).literal_instant(local),
+            Self::Supplied(zone) | Self::Zone(zone) => {
+                zone.resolve_within(local, steps).literal_instant(local)
+            }
         }
     }
 
     /// The instant an anchor the timeline placed names on this clock: the
     /// timeline reads a floating time as if on UTC, so a supplied zone reads
     /// it again.
-    fn reread(&self, at: i64) -> i64 {
+    fn reread(&mut self, at: i64, steps: &mut u64) -> i64 {
         match self {
-            Self::Supplied(_) => self.instant(IcalRecurDateTime::from_seconds(at)),
+            Self::Supplied(_) => self.instant(IcalRecurDateTime::from_seconds(at), steps),
             _ => at,
         }
     }
 
     /// The local time this clock shows at an instant.
-    fn local(&self, instant: i64) -> IcalRecurDateTime {
+    fn local(&mut self, instant: i64, steps: &mut u64) -> IcalRecurDateTime {
         match self {
             Self::Utc | Self::Floating => IcalRecurDateTime::from_seconds(instant),
-            Self::Supplied(zone) | Self::Zone(zone) => zone.local(instant),
+            Self::Supplied(zone) | Self::Zone(zone) => zone.local_within(instant, steps),
         }
     }
 
     /// An instant moved by nominal days on this clock, then by exact seconds
     /// (RFC 5545 3.3.6).
-    fn add(&self, instant: i64, days: i64, seconds: i64) -> i64 {
+    fn add(&mut self, instant: i64, days: i64, seconds: i64, steps: &mut u64) -> i64 {
         let moved = match days {
             0 => instant,
             days => {
                 let local = self
-                    .local(instant)
+                    .local(instant, steps)
                     .seconds()
                     .saturating_add(days.saturating_mul(DAY));
-                self.instant(IcalRecurDateTime::from_seconds(local))
+                self.instant(IcalRecurDateTime::from_seconds(local), steps)
             }
         };
 

@@ -127,6 +127,11 @@
 //! `VALARM` trigger from the start or the end of the occurrence it belongs
 //! to, and lists the instants alarms fire at over a window.
 //!
+//! A calendar received from somebody can ask for endless work, a rule
+//! recurring every second for one. What reads a whole window therefore has a
+//! twin that takes a number of steps and gives up once none is left (see the
+//! [`recur`] header).
+//!
 //! A zone crosses back into expansion for one purpose, and changes nothing
 //! about it: RFC 5545 3.3.10 forbids counting an instance a rule generates at
 //! a local time the clock jumped over, so an expansion given a zone drops

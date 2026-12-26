@@ -43,7 +43,7 @@
 //! on a viewer's clock reads the civil time back with
 //! [`IcalRecurDateTime::from_seconds`] and resolves it there.
 
-use core::iter;
+use core::{iter, slice};
 
 use alloc::{collections::VecDeque, vec, vec::Vec};
 
@@ -56,8 +56,9 @@ use crate::{
             IcalRecurOverride, IcalRecurSet, IcalRecurSetExpand, IcalRecurZone, anchor_of,
             read_uid, text_of,
         },
+        spend,
     },
-    tz::{IcalTz, IcalTzTransitions},
+    tz::{IcalTz, IcalTzTransitions, Zones},
     value::{IcalValue, duration::IcalDuration},
 };
 
@@ -107,7 +108,7 @@ pub struct IcalRecurInstant {
 #[derive(Clone, Debug)]
 pub struct IcalRecurTimeline {
     set: IcalRecurSet,
-    zone: Option<IcalTz>,
+    zone: Option<IcalTzTransitions>,
     floating: bool,
     date: bool,
     span: Span,
@@ -134,8 +135,37 @@ impl IcalRecurTimeline {
     /// and walks empty rather than failing; an override with no series is
     /// still the instance it names.
     pub fn of_uid(components: &[IcalComponent<'_>], uid: &str, zones: &[IcalTz]) -> Self {
-        let (series, set, overrides) = read_uid(components, uid, zones);
-        Self::of_series(series, set, overrides, zones)
+        let mut steps = u64::MAX;
+        let mut zones = Zones::of(zones, &mut steps);
+
+        Self::read(components, uid, &mut zones, &mut steps)
+    }
+
+    /// [`of_uid`](Self::of_uid) within `steps`, lowered by what the reading
+    /// takes, `None` once none is left (see the
+    /// [recurrence](crate::recur) header).
+    pub fn of_uid_within(
+        components: &[IcalComponent<'_>],
+        uid: &str,
+        zones: &[IcalTz],
+        steps: &mut u64,
+    ) -> Option<Self> {
+        let mut zones = Zones::of(zones, steps);
+        let timeline = Self::read(components, uid, &mut zones, steps);
+
+        (*steps > 0).then_some(timeline)
+    }
+
+    /// [`of_uid`](Self::of_uid), through zones held already, what is read
+    /// stopping short once no step is left.
+    pub(crate) fn read(
+        components: &[IcalComponent<'_>],
+        uid: &str,
+        zones: &mut Zones<'_>,
+        steps: &mut u64,
+    ) -> Self {
+        let (series, set, overrides) = read_uid(components, uid, zones, steps);
+        Self::of_series(components, series, set, overrides, zones, steps)
     }
 
     /// Read one component as a series of its own, with no override, every
@@ -144,32 +174,45 @@ impl IcalRecurTimeline {
     /// The way to a component carrying no `UID`, which no override can name:
     /// RFC 5545 requires one, but a calendar in the wild may lack it.
     pub fn of_component(component: &IcalComponent<'_>, zones: &[IcalTz]) -> Self {
-        let set = IcalRecurSet::of_component_in(component, zones);
-        Self::of_series(Some(component), set, Vec::new(), zones)
+        let mut steps = u64::MAX;
+        let mut zones = Zones::of(zones, &mut steps);
+        let set = IcalRecurSet::read(component, &mut zones, &mut steps);
+
+        let components = slice::from_ref(component);
+        Self::of_series(components, Some(0), set, vec![], &mut zones, &mut steps)
     }
 
-    fn of_series(
-        series: Option<&IcalComponent<'_>>,
+    /// The timeline of what [`read_uid`] chose among `components`.
+    pub(crate) fn of_series(
+        components: &[IcalComponent<'_>],
+        series: Option<usize>,
         mut set: IcalRecurSet,
-        overrides: Vec<(IcalRecurOverride, &IcalComponent<'_>)>,
-        zones: &[IcalTz],
+        overrides: Vec<(IcalRecurOverride, usize)>,
+        zones: &mut Zones<'_>,
+        steps: &mut u64,
     ) -> Self {
+        let series = series.map(|place| &components[place]);
+
         let futures = overrides
             .iter()
             .filter(|(over, _)| over.this_and_future)
-            .map(|(over, component)| (over.id, Span::of_component(component, zones)))
+            .map(|(over, place)| {
+                let span = Span::of_component(&components[*place], zones, steps);
+                (over.id, span)
+            })
             .collect();
 
         let (overs, overrides) = overrides
             .into_iter()
-            .filter_map(|(over, component)| {
-                Some((over, Placed::of_component(component, over.id, zones)?))
+            .filter_map(|(over, place)| {
+                let placed = Placed::of_component(&components[place], over.id, zones, steps)?;
+                Some((over, placed))
             })
             .unzip();
         set.overrides = overs;
 
         let zone = match &set.zone {
-            IcalRecurZone::Tz(id) => zones.iter().find(|zone| zone.id == *id).cloned(),
+            IcalRecurZone::Tz(id) => zones.get(id, steps).cloned(),
             _ => None,
         };
 
@@ -181,9 +224,13 @@ impl IcalRecurTimeline {
 
         let date = series.and_then(anchor_of).is_some_and(is_date);
 
-        let span = series.map_or(Span::Exact(0), |series| Span::of_component(series, zones));
+        let span = series.map_or(Span::Exact(0), |series| {
+            Span::of_component(series, zones, steps)
+        });
 
-        let periods = series.map_or_else(Vec::new, |series| periods_of(series, &set.zone, zones));
+        let periods = series.map_or_else(Vec::new, |series| {
+            periods_of(series, &set.zone, zones, steps)
+        });
 
         Self {
             set,
@@ -211,6 +258,53 @@ impl IcalRecurTimeline {
     /// override moving an instance into the window from outside it is
     /// yielded too. A consumer bounding what one series yields takes from it.
     pub fn expand(&self, from: i64, until: i64) -> IcalRecurTimelineExpand<'_> {
+        let mut steps = u64::MAX;
+        self.walk(from, until, &mut steps)
+    }
+
+    /// Every occurrence [`expand`](Self::expand) yields over the window, in
+    /// identity order, within `steps`, lowered by what the walk takes, `None`
+    /// once none is left (see the [recurrence](crate::recur) header).
+    pub fn expand_within(
+        &self,
+        from: i64,
+        until: i64,
+        steps: &mut u64,
+    ) -> Option<Vec<IcalRecurInstant>> {
+        let mut walk = self.walk(from, until, steps);
+        let mut instants = Vec::new();
+
+        while let Some(instant) = walk.next_within(steps) {
+            instants.push(instant);
+        }
+
+        (*steps > 0).then_some(instants)
+    }
+
+    /// The first occurrence [`expand`](Self::expand) yields over the window,
+    /// if it yields any, within `steps`, lowered by what the walk takes,
+    /// `None` once none is left (see the [recurrence](crate::recur) header).
+    pub fn first_within(
+        &self,
+        from: i64,
+        until: i64,
+        steps: &mut u64,
+    ) -> Option<Option<IcalRecurInstant>> {
+        let first = self.walk(from, until, steps).next_within(steps);
+        (*steps > 0).then_some(first)
+    }
+
+    /// The walk [`expand`](Self::expand) is, what opening it takes paid for.
+    pub(crate) fn walk(
+        &self,
+        from: i64,
+        until: i64,
+        steps: &mut u64,
+    ) -> IcalRecurTimelineExpand<'_> {
+        let listed = self.periods.len() + self.futures.len() + 2 * self.overrides.len();
+        let zoned = self.zone.as_ref().map_or(0, IcalTzTransitions::size);
+        spend(steps, listed as u64 + zoned);
+
         let reach = self
             .periods
             .iter()
@@ -245,11 +339,9 @@ impl IcalRecurTimeline {
                 .saturating_sub(behind),
         );
 
-        let mut walk = match &self.zone {
-            Some(zone) => self.set.expand_in_zone(zone),
-            None => self.set.expand(),
-        };
+        let mut walk = self.set.walk(self.zone.as_ref(), steps);
         walk.skip_to(lo);
+        walk.stop_after(hi);
 
         // NOTE: An override whose identity the bounded walk never reaches may
         // still move its instance into the window, so those are placed apart,
@@ -264,14 +356,18 @@ impl IcalRecurTimeline {
                 _ => continue,
             };
 
-            if self.yields(placed.id) {
+            if *steps == 0 {
+                break;
+            }
+
+            if self.set.keeps(placed.id, steps) {
                 outside.push_back(index);
             }
         }
 
         IcalRecurTimelineExpand {
             timeline: self,
-            clock: Clock::of_zone(self.zone.clone()),
+            zone: self.zone.clone(),
             walk,
             from,
             until,
@@ -292,25 +388,19 @@ impl IcalRecurTimeline {
     /// `RANGE=THISANDFUTURE` override at or before it says, else as the
     /// series does.
     fn span_at(&self, id: IcalRecurDateTime) -> Span {
-        self.futures
-            .iter()
-            .rfind(|(from, _)| *from <= id)
-            .map_or(self.span, |(_, span)| *span)
-    }
+        let after = self.futures.partition_point(|(from, _)| *from <= id);
 
-    /// Whether the full walk yields an identity, which an override's is unless
-    /// an `EXDATE` or an `EXRULE` removes it.
-    fn yields(&self, id: IcalRecurDateTime) -> bool {
-        let mut walk = self.set.expand();
-        walk.skip_to(id);
-        walk.next().is_some_and(|occurrence| occurrence.id == id)
+        after
+            .checked_sub(1)
+            .map_or(self.span, |index| self.futures[index].1)
     }
 }
 
 /// The lazy walk of an [`IcalRecurTimeline`] over a window, in identity order.
 pub struct IcalRecurTimelineExpand<'a> {
     timeline: &'a IcalRecurTimeline,
-    clock: Clock,
+    /// The zone of the series' clock, the timeline's own.
+    zone: Option<IcalTzTransitions>,
     walk: IcalRecurSetExpand<'a>,
     from: i64,
     until: i64,
@@ -326,8 +416,21 @@ impl Iterator for IcalRecurTimelineExpand<'_> {
     type Item = IcalRecurInstant;
 
     fn next(&mut self) -> Option<Self::Item> {
+        let mut steps = u64::MAX;
+        self.next_within(&mut steps)
+    }
+}
+
+impl IcalRecurTimelineExpand<'_> {
+    /// The next occurrence in the window, `None` once the walk is over or no
+    /// step is left, which the steps tell apart.
+    pub(crate) fn next_within(&mut self, steps: &mut u64) -> Option<IcalRecurInstant> {
         loop {
-            let instant = self.next_placed()?;
+            let instant = self.next_placed(steps)?;
+
+            if *steps == 0 {
+                return None;
+            }
 
             let overlaps = instant.start < self.until
                 && (instant.end > self.from
@@ -338,26 +441,28 @@ impl Iterator for IcalRecurTimelineExpand<'_> {
             }
         }
     }
-}
 
-impl IcalRecurTimelineExpand<'_> {
     /// The next occurrence placed, in the window or not.
-    fn next_placed(&mut self) -> Option<IcalRecurInstant> {
+    fn next_placed(&mut self, steps: &mut u64) -> Option<IcalRecurInstant> {
         let timeline = self.timeline;
 
         if let Some(index) = self.before.pop_front() {
-            return Some(self.of_override(index));
+            return Some(self.of_override(index, steps));
         }
 
         if self.walking {
-            match self.walk.next() {
+            match self.walk.next_within(steps) {
                 Some(occurrence) if occurrence.id < self.hi => {
                     if let Some(index) = occurrence.over {
-                        return Some(self.of_override(index));
+                        return Some(self.of_override(index, steps));
                     }
 
-                    let start = self.clock.instant(occurrence.start);
-                    let id_instant = self.clock.instant(occurrence.id);
+                    let mut clock = Clock {
+                        zone: self.zone.as_mut(),
+                        floating: timeline.floating,
+                    };
+                    let start = clock.instant(occurrence.start, steps);
+                    let id_instant = clock.instant(occurrence.id, steps);
 
                     let end = match timeline
                         .periods
@@ -367,7 +472,8 @@ impl IcalRecurTimelineExpand<'_> {
                         Err(_) => timeline.span_at(occurrence.id).end(
                             occurrence.start,
                             start,
-                            &mut self.clock,
+                            &mut clock,
+                            steps,
                         ),
                     };
 
@@ -386,7 +492,7 @@ impl IcalRecurTimelineExpand<'_> {
         }
 
         if let Some(index) = self.after.pop_front() {
-            return Some(self.of_override(index));
+            return Some(self.of_override(index, steps));
         }
 
         None
@@ -394,9 +500,15 @@ impl IcalRecurTimelineExpand<'_> {
 
     /// The occurrence an override places, its identity resolved on the series'
     /// clock.
-    fn of_override(&mut self, index: usize) -> IcalRecurInstant {
+    fn of_override(&mut self, index: usize, steps: &mut u64) -> IcalRecurInstant {
         let placed = &self.timeline.overrides[index];
-        placed.instant(self.clock.instant(placed.id), true)
+
+        let mut clock = Clock {
+            zone: self.zone.as_mut(),
+            floating: self.timeline.floating,
+        };
+
+        placed.instant(clock.instant(placed.id, steps), true)
     }
 }
 
@@ -418,19 +530,20 @@ impl Placed {
     fn of_component(
         component: &IcalComponent<'_>,
         id: IcalRecurDateTime,
-        zones: &[IcalTz],
+        zones: &mut Zones<'_>,
+        steps: &mut u64,
     ) -> Option<Self> {
         let anchor = anchor_of(component)?;
-        let (local, mut clock) = written(anchor, zones)?;
-        let start = clock.instant(local);
-        let span = Span::of_component(component, zones);
-        let end = span.end(local, start, &mut clock);
+        let span = Span::of_component(component, zones, steps);
+        let (local, mut clock) = written(anchor, zones, steps)?;
+        let start = clock.instant(local, steps);
+        let end = span.end(local, start, &mut clock, steps);
 
         Some(Self {
             id,
             start: start.min(end),
             end: end.max(start),
-            floating: clock.floating(),
+            floating: clock.floating,
             date: is_date(anchor),
         })
     }
@@ -463,7 +576,7 @@ impl Span {
     /// How a component's occurrences end: its `DTEND` (a `VTODO`'s `DUE`)
     /// against its `DTSTART`, each on its own clock, else its `DURATION`, else
     /// RFC 5545 3.6.1's default.
-    fn of_component(component: &IcalComponent<'_>, zones: &[IcalTz]) -> Self {
+    fn of_component(component: &IcalComponent<'_>, zones: &mut Zones<'_>, steps: &mut u64) -> Self {
         let start = prop_of(component, IcalPropKind::DtStart);
 
         let end = match is_kind(component, IcalComponentKind::VTodo) {
@@ -471,13 +584,13 @@ impl Span {
             false => IcalPropKind::DtEnd,
         };
 
-        let instant = |prop| {
-            let (local, mut clock) = written(prop, zones)?;
-            Some(clock.instant(local))
+        let mut instant = |prop: &IcalProp<'_>| {
+            let (local, mut clock) = written(prop, zones, steps)?;
+            Some(clock.instant(local, steps))
         };
 
-        if let Some(start) = start.and_then(instant)
-            && let Some(end) = prop_of(component, end).and_then(instant)
+        if let Some(start) = start.and_then(&mut instant)
+            && let Some(end) = prop_of(component, end).and_then(&mut instant)
         {
             return Self::Exact(end - start);
         }
@@ -503,7 +616,13 @@ impl Span {
 
     /// The end of an occurrence starting at a civil time on `clock`, which is
     /// the instant `start`.
-    fn end(&self, local: IcalRecurDateTime, start: i64, clock: &mut Clock) -> i64 {
+    fn end(
+        &self,
+        local: IcalRecurDateTime,
+        start: i64,
+        clock: &mut Clock<'_>,
+        steps: &mut u64,
+    ) -> i64 {
         match *self {
             Self::Exact(seconds) => start.saturating_add(seconds),
             Self::Nominal { days, seconds } => {
@@ -513,7 +632,7 @@ impl Span {
                     .clamp(EARLIEST, LATEST);
 
                 clock
-                    .instant(IcalRecurDateTime::from_seconds(local))
+                    .instant(IcalRecurDateTime::from_seconds(local), steps)
                     .saturating_add(seconds)
             }
         }
@@ -547,67 +666,61 @@ impl Span {
     }
 }
 
-/// The clock a civil time is resolved on: a zone, UTC, or none.
-#[derive(Clone, Debug)]
-enum Clock {
-    Utc,
-    Floating,
-    Zone(IcalTzTransitions),
+/// The clock a civil time is resolved on: a zone's, UTC, or none.
+struct Clock<'z> {
+    /// `None` for UTC and for a floating clock, read as UTC.
+    zone: Option<&'z mut IcalTzTransitions>,
+    floating: bool,
 }
 
-impl Clock {
+impl<'z> Clock<'z> {
     /// The clock a written time is told on, a `TZID` no zone defines reading
     /// floating.
-    fn of(zone: &IcalRecurZone, zones: &[IcalTz]) -> Self {
-        match zone {
-            IcalRecurZone::Utc => Self::Utc,
-            IcalRecurZone::Floating => Self::Floating,
-            IcalRecurZone::Tz(id) => {
-                Self::of_zone(zones.iter().find(|zone| zone.id == *id).cloned())
-            }
-        }
-    }
+    fn of(zone: &IcalRecurZone, zones: &'z mut Zones<'_>, steps: &mut u64) -> Self {
+        let held = match zone {
+            IcalRecurZone::Tz(id) => zones.get(id, steps),
+            _ => None,
+        };
 
-    fn of_zone(zone: Option<IcalTz>) -> Self {
-        match zone {
-            Some(zone) => Self::Zone(IcalTzTransitions::of_zone(zone)),
-            None => Self::Floating,
+        Self {
+            floating: held.is_none() && *zone != IcalRecurZone::Utc,
+            zone: held,
         }
     }
 
     /// The instant a civil time names on this clock, read as a written
     /// `DATE-TIME` (RFC 5545 3.3.5): a gap takes the offset before it, a fold
     /// the earlier one, and no zone reads as UTC.
-    fn instant(&mut self, local: IcalRecurDateTime) -> i64 {
-        match self {
-            Self::Zone(zone) => zone.resolve(local).literal_instant(local),
-            Self::Utc | Self::Floating => local.seconds(),
+    fn instant(&mut self, local: IcalRecurDateTime, steps: &mut u64) -> i64 {
+        match &mut self.zone {
+            Some(zone) => zone.resolve_within(local, steps).literal_instant(local),
+            None => local.seconds(),
         }
-    }
-
-    fn floating(&self) -> bool {
-        matches!(self, Self::Floating)
     }
 }
 
 /// The civil time a date property states, and the clock it is told on.
-fn written(prop: &IcalProp<'_>, zones: &[IcalTz]) -> Option<(IcalRecurDateTime, Clock)> {
+fn written<'z>(
+    prop: &IcalProp<'_>,
+    zones: &'z mut Zones<'_>,
+    steps: &mut u64,
+) -> Option<(IcalRecurDateTime, Clock<'z>)> {
     let text = text_of(&prop.value)?;
     let local = IcalRecurDateTime::parse(text).ok()?;
+    let zone = IcalRecurZone::of(&prop.params, text);
 
-    Some((
-        local,
-        Clock::of(&IcalRecurZone::of(&prop.params, text), zones),
-    ))
+    Some((local, Clock::of(&zone, zones, steps)))
 }
 
 /// The identity of every `RDATE` period of a component, told on the series'
 /// clock, and the seconds it lasts: to its end on its own clock, or for its
-/// duration from its start.
+/// duration from its start. A bound is in UTC or on the property's own clock,
+/// which is read once for all.
 fn periods_of(
     component: &IcalComponent<'_>,
     series: &IcalRecurZone,
-    zones: &[IcalTz],
+    zones: &mut Zones<'_>,
+    steps: &mut u64,
 ) -> Vec<(IcalRecurDateTime, i64)> {
     let mut periods = Vec::new();
 
@@ -622,7 +735,17 @@ fn periods_of(
             _ => Vec::new(),
         };
 
+        let named = IcalRecurZone::of(&prop.params, "");
+        let zone_of = |bound: &str| match bound.ends_with(['Z', 'z']) {
+            true => &IcalRecurZone::Utc,
+            false => &named,
+        };
+
         for item in items {
+            if !spend(steps, 1) {
+                break;
+            }
+
             let Some((start, end)) = item.split_once('/') else {
                 continue;
             };
@@ -631,14 +754,11 @@ fn periods_of(
                 continue;
             };
 
-            let zone = IcalRecurZone::of(&prop.params, start);
-            let mut clock = Clock::of(&zone, zones);
-            let at = clock.instant(local);
+            let zone = zone_of(start);
+            let at = Clock::of(zone, zones, steps).instant(local, steps);
 
             let until = match IcalRecurDateTime::parse(end) {
-                Ok(end_local) => {
-                    Clock::of(&IcalRecurZone::of(&prop.params, end), zones).instant(end_local)
-                }
+                Ok(local) => Clock::of(zone_of(end), zones, steps).instant(local, steps),
                 Err(_) => {
                     let duration = IcalDuration::from(end);
 
@@ -646,11 +766,13 @@ fn periods_of(
                         continue;
                     };
 
-                    Span::Nominal { days, seconds }.end(local, at, &mut clock)
+                    let mut clock = Clock::of(zone, zones, steps);
+                    Span::Nominal { days, seconds }.end(local, at, &mut clock, steps)
                 }
             };
 
-            periods.push((zone.tell(local, series, zones), (until - at).max(0)));
+            let id = zone.tell(local, series, zones, steps);
+            periods.push((id, (until - at).max(0)));
         }
     }
 

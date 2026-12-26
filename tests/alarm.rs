@@ -230,6 +230,72 @@ fn a_weekly_series_with_a_moved_instance_fires_the_override_alarms() {
 }
 
 #[test]
+fn each_holder_is_named_by_its_place() {
+    let raw = calendar(&format!(
+        "{}{}{}{}",
+        event("DTSTART:20261007T090000Z\r\n", &[]).replace("UID:1", "UID:2"),
+        event(
+            "RECURRENCE-ID:20261014T090000Z\r\nDTSTART:20261014T100000Z\r\n",
+            &["TRIGGER:-PT30M\r\n"],
+        ),
+        event(
+            "DTSTART:20261007T090000Z\r\nRRULE:FREQ=WEEKLY\r\n",
+            &["TRIGGER:-PT10M\r\n"],
+        ),
+        event(
+            "RECURRENCE-ID:20261007T090000Z\r\nDTSTART:20261007T093000Z\r\n",
+            &[]
+        ),
+    ));
+
+    let holders: Vec<_> = alarms(&raw).holders().collect();
+    let expected = [
+        (None, 2),
+        (Some(civil(2026, 10, 7, 9, 0)), 3),
+        (Some(civil(2026, 10, 14, 9, 0)), 1),
+    ];
+    assert_eq!(holders, expected);
+
+    let lone = calendar(&event(
+        "RECURRENCE-ID:20261007T090000Z\r\nDTSTART:20261007T093000Z\r\n",
+        &[],
+    ));
+    let holders: Vec<_> = alarms(&lone).holders().collect();
+    assert_eq!(holders, [(Some(civil(2026, 10, 7, 9, 0)), 0)]);
+}
+
+#[test]
+fn the_highest_sequence_holds_the_alarms() {
+    let raw = calendar(&format!(
+        "{}{}{}{}",
+        event(
+            "SEQUENCE:2\r\nDTSTART:20261007T090000Z\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\n",
+            &["TRIGGER:-PT10M\r\n"],
+        ),
+        event(
+            "SEQUENCE:1\r\nDTSTART:20261007T090000Z\r\n",
+            &["TRIGGER:-PT1H\r\n"]
+        ),
+        event(
+            "SEQUENCE:2\r\nRECURRENCE-ID:20261014T090000Z\r\nDTSTART:20261014T100000Z\r\n",
+            &["TRIGGER:-PT2H\r\n"],
+        ),
+        event(
+            "SEQUENCE:3\r\nRECURRENCE-ID:20261014T090000Z\r\nDTSTART:20261014T110000Z\r\n",
+            &["TRIGGER:-PT5M\r\n"],
+        ),
+    ));
+
+    let held = alarms(&raw);
+    let places: Vec<_> = held.holders().map(|(_, place)| place).collect();
+    assert_eq!(places, [0, 3]);
+
+    let fired = held.firings(utc(2026, 10, 1, 0, 0), utc(2026, 11, 1, 0, 0), None);
+    let expected = [utc(2026, 10, 7, 8, 50), utc(2026, 10, 14, 10, 55)];
+    assert_eq!(instants(&fired), expected);
+}
+
+#[test]
 fn an_override_without_alarms_fires_none() {
     let raw = calendar(&format!(
         "{}{}",

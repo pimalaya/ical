@@ -37,6 +37,24 @@
 //!
 //! The typed rule is not the round-trip path (the syntax tree is), so ignored
 //! parts are dropped rather than carried.
+//!
+//! ## Work, counted in steps
+//!
+//! A calendar off the wire can ask for more work than anybody waits for: a
+//! rule recurring every second, an `EXRULE` removing every instance of it, a
+//! zone of a million transitions, an alarm repeating four billion times. A
+//! lazy walk is bounded by whoever takes from it, but a function reading a
+//! whole window has nobody to stop it.
+//!
+//! Each such function therefore has a twin named `within`, such as
+//! [`IcalRecurTimeline::expand_within`]: it takes the steps it may still
+//! spend, lowers them as it goes, and answers `None` once none is left. A
+//! step is one small thing done, a day tried against a rule, a date read, a
+//! zone's transition placed, so a budget bounds the time and the memory
+//! whatever the calendar says. The same steps given to several calls bound
+//! them together.
+//!
+//! [`IcalRecurTimeline::expand_within`]: instant::IcalRecurTimeline::expand_within
 
 mod civil;
 pub mod expand;
@@ -48,6 +66,13 @@ pub mod validate;
 use core::{fmt, num::ParseIntError, ops::Range, str::FromStr};
 
 use alloc::{string::String, vec::Vec};
+
+/// Takes what something costs off the steps left, and says whether any is
+/// (see the [module](self) header).
+pub(crate) fn spend(steps: &mut u64, cost: u64) -> bool {
+    *steps = steps.saturating_sub(cost);
+    *steps > 0
+}
 
 /// A civil date and time, with no time zone and no offset.
 ///
@@ -501,6 +526,22 @@ impl IcalRecurRule {
         rule.freq = freq.ok_or(IcalRecurRuleError::FreqMissing)?;
 
         Ok(rule)
+    }
+
+    /// How many values its `BY` parts list, what copying it or asking it
+    /// about a day grows with.
+    pub(crate) fn size(&self) -> u64 {
+        let values = self.by_second.len()
+            + self.by_minute.len()
+            + self.by_hour.len()
+            + self.by_day.len()
+            + self.by_month_day.len()
+            + self.by_year_day.len()
+            + self.by_week_no.len()
+            + self.by_month.len()
+            + self.by_set_pos.len();
+
+        values as u64
     }
 }
 

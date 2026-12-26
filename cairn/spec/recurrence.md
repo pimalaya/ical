@@ -295,7 +295,7 @@ Each civil time SHALL be resolved through the zone its own clock names only once
 
 The end SHALL come from the occurrence's own component: its `DTEND` (a `VTODO`'s `DUE`) on its own clock, else its `DURATION`, else RFC 5545 3.6.1's default, a day for a `VEVENT` on a date and none otherwise. A `DTEND` span SHALL apply to every other instance as the exact seconds it measures (RFC 5545 3.8.5.3), an `RDATE` period's own span to its instance, and an instance a `RANGE=THISANDFUTURE` override shifts SHALL end as that override's own component does, the latest in force winning. A nominal duration SHALL be added in wall-clock days on the start's clock before resolution, an exact one in seconds after. An end before its start SHALL be swapped with it, the identity staying on `DTSTART` so a `RECURRENCE-ID` or an `EXDATE` still names it, and the walk SHALL reach an occurrence whose swapped start falls in the window.
 
-An occurrence SHALL be yielded when it starts before `until` and ends after `from`, or, lasting no time, starts within the window, an override moving an instance in from outside the window included. The walk SHALL skip ahead to the window rather than walk from `DTSTART`, and SHALL bound nothing itself: a consumer bounding what one series yields takes from it. A series with no start, a `DTSTART` or a task's `DUE`, SHALL yield nothing and not fail. The same components, zones and window SHALL always yield the same occurrences.
+An occurrence SHALL be yielded when it starts before `until` and ends after `from`, or, lasting no time, starts within the window, an override moving an instance in from outside the window included. The walk SHALL skip ahead to the window rather than walk from `DTSTART` and SHALL end with it, a rule matching nothing more followed no further; it SHALL bound nothing else itself: a consumer bounds what one series costs with steps (below), or takes from the walk. A series with no start, a `DTSTART` or a task's `DUE`, SHALL yield nothing and not fail. The same components, zones and window SHALL always yield the same occurrences.
 
 #### Scenario: A one-day duration across a transition
 - GIVEN `DTSTART;TZID=Europe/Paris:20261024T120000`, `DURATION:P1D` and the Paris `VTIMEZONE`
@@ -332,9 +332,37 @@ An occurrence SHALL be yielded when it starts before `until` and ends after `fro
 - WHEN the series is walked
 - THEN every later instance starts three hours earlier and lasts seven hours
 
+### Requirement: Work is counted in steps, on request
+
+Every function reading a whole window, or all of a calendar's zones, SHALL have a twin taking the steps it may spend: `IcalRecurTimeline::of_uid_within`, `expand_within` and `first_within`, the first occurrence alone, here; `IcalAlarms::of_uid_within` and `firings_within` ([alarm](./alarm.md)); `tzdb::zones_within` ([tz](./tz.md)). A twin SHALL lower the steps by what it does and answer `None` once none is left, never a part of the answer, so the same steps given to several calls bound them together.
+
+A step is one small thing done: a day tried against a rule, a date read, a zone's transition placed, a repetition passed over. The time and the memory of a call SHALL both stay in proportion to the steps it spends, whatever the calendar says. With steps enough a twin SHALL give what the plain function gives, and the same calendar, zones and window SHALL always take the same steps, on any machine.
+
+An ordinary series SHALL take few, however long it has run: twenty years of a weekly series are read, one of its weeks walked and its alarms listed, in under twenty thousand.
+
+#### Scenario: A rule recurring every second
+- GIVEN an event with `RRULE:FREQ=SECONDLY`, alone or beside the `EXRULE` removing its every instance
+- WHEN a week of it is walked within 200,000 steps
+- THEN the answer is `None`
+
+#### Scenario: The first occurrence of an endless rule
+- GIVEN an event with `RRULE:FREQ=MINUTELY`
+- WHEN its first occurrence in a week is asked for within 20,000 steps
+- THEN it is the week's first minute, and `None` once an `EXRULE:FREQ=MINUTELY` removes every instance
+
+#### Scenario: A rule matching nothing
+- GIVEN an event of January with `RRULE:FREQ=MINUTELY;BYMONTH=2;BYMONTHDAY=30`
+- WHEN a week of July is walked within 20,000 steps
+- THEN the answer is an empty list, not `None`: the walk ends with the week
+
+#### Scenario: The same steps for several calls
+- GIVEN the steps that reading a series, walking it and listing its firings take together
+- WHEN the three are given exactly those
+- THEN the last answers `None`, and with one more step all three answer
+
 ### Requirement: The highest SEQUENCE is the revision
 
-Of the components of one `UID` with no `RECURRENCE-ID`, the one with the highest `SEQUENCE` (RFC 5545 3.8.7.4) SHALL be the series, the last listed of equals; of the overrides naming one instance, the highest `SEQUENCE` SHALL win, the first listed of equals; a missing `SEQUENCE` SHALL count as 0. Both `IcalRecurSet::of_uid_in` and `IcalRecurTimeline::of_uid` SHALL read them so.
+Of the components of one `UID` with no `RECURRENCE-ID`, the one with the highest `SEQUENCE` (RFC 5545 3.8.7.4) SHALL be the series, the last listed of equals; of the overrides naming one instance, the highest `SEQUENCE` SHALL win, the first listed of equals; a missing `SEQUENCE` SHALL count as 0. `IcalRecurSet::of_uid_in`, `IcalRecurTimeline::of_uid` and `IcalAlarms::of_uid` SHALL all read them so.
 
 An override carrying an `RRULE`, with a lower `SEQUENCE` than the series, and naming an instance the series does not generate SHALL be dropped: it is a former series a reschedule left behind. Every other override naming no generated instance SHALL still stand, as above.
 

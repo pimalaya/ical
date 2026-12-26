@@ -58,7 +58,7 @@ use alloc::{vec, vec::Vec};
 use crate::{
     recur::{
         IcalRecurDateTime, IcalRecurFreq, IcalRecurMonth, IcalRecurRule, IcalRecurSkip, civil,
-        scale::IcalRecurScale,
+        scale::IcalRecurScale, spend,
     },
     tz::{IcalTz, IcalTzTransitions},
 };
@@ -142,6 +142,8 @@ pub struct IcalRecurExpand {
     floor: Option<IcalRecurDateTime>,
     done: bool,
     zone: Option<IcalTzTransitions>,
+    /// What asking the rule about one day costs, in steps.
+    weight: u64,
 }
 
 impl IcalRecurExpand {
@@ -182,6 +184,7 @@ impl IcalRecurExpand {
             floor: None,
             done: alien,
             zone: None,
+            weight: 1 + rule.size() / 16,
             rule,
             start,
         }
@@ -196,8 +199,13 @@ impl IcalRecurExpand {
     ///
     /// The zone is taken owned, so the iterator keeps no lifetime and stays
     /// the same type it was without one.
-    pub fn in_zone(mut self, zone: IcalTz) -> Self {
-        self.zone = Some(IcalTzTransitions::of_zone(zone));
+    pub fn in_zone(self, zone: IcalTz) -> Self {
+        self.in_transitions(IcalTzTransitions::of_zone(zone))
+    }
+
+    /// [`in_zone`](Self::in_zone), over a zone held already.
+    pub(crate) fn in_transitions(mut self, zone: IcalTzTransitions) -> Self {
+        self.zone = Some(zone);
         self
     }
 
@@ -278,19 +286,77 @@ impl IcalRecurExpand {
         self
     }
 
+    /// Ends the walk after `until` at the latest, as an `UNTIL` of the rule's
+    /// own does, so that a rule matching nothing more is not followed to the
+    /// last year.
+    pub(crate) fn stop_after(&mut self, until: IcalRecurDateTime) {
+        let until = self.rule.until.map_or(until, |own| own.min(until));
+        self.rule.until = Some(until);
+    }
+
+    /// The next occurrence, `None` once the walk is over or no step is left,
+    /// which the steps tell apart.
+    pub(crate) fn next_within(&mut self, steps: &mut u64) -> Option<IcalRecurDateTime> {
+        while !self.done {
+            while self.index < self.buffer.len() {
+                let candidate = self.buffer[self.index];
+                self.index += 1;
+
+                if candidate < self.start {
+                    continue;
+                }
+
+                // NOTE: RFC 5545 3.3.10 ignores an instance at a nonexistent
+                // local time and forbids counting it, so a gap is skipped
+                // before either bound is consulted and before `emitted` rises.
+                if self
+                    .zone
+                    .as_mut()
+                    .is_some_and(|zone| zone.is_gap_within(candidate, steps))
+                {
+                    continue;
+                }
+
+                if *steps == 0 {
+                    return None;
+                }
+
+                if self.rule.until.is_some_and(|until| candidate > until)
+                    || self.rule.count.is_some_and(|count| self.emitted >= count)
+                {
+                    self.done = true;
+                    return None;
+                }
+
+                self.emitted += 1;
+
+                if self.floor.is_some_and(|floor| candidate < floor) {
+                    continue;
+                }
+
+                return Some(candidate);
+            }
+
+            if !self.fill(steps) {
+                self.done = true;
+            }
+        }
+
+        None
+    }
+
     /// Loads the next non-empty period into the buffer.
     ///
     /// Returns whether one was found, a `false` meaning the rule is spent
-    /// (bounded out, or given up on).
-    fn fill(&mut self) -> bool {
+    /// (bounded out, or given up on), or that no step is left.
+    fn fill(&mut self, steps: &mut u64) -> bool {
         self.buffer.clear();
         self.index = 0;
         let mut budget = EMPTY_PERIODS;
         while self.buffer.is_empty() {
-            if !self.seek(&mut budget) || budget == 0 {
+            if !self.seek(&mut budget, steps) || budget == 0 || !self.collect(steps) {
                 return false;
             }
-            self.collect();
             self.step();
             budget -= 1;
         }
@@ -307,7 +373,7 @@ impl IcalRecurExpand {
     /// A daily or coarser frequency has no such gap to close. Every skip
     /// spends one unit of the caller's budget, since a gate that keeps failing
     /// walks the calendar just as a run of empty periods does.
-    fn seek(&mut self, budget: &mut u32) -> bool {
+    fn seek(&mut self, budget: &mut u32, steps: &mut u64) -> bool {
         loop {
             if self.cursor.year > MAX_YEAR
                 || *budget == 0
@@ -315,6 +381,7 @@ impl IcalRecurExpand {
                     .rule
                     .until
                     .is_some_and(|until| self.cursor > until && self.opening() > until)
+                || !spend(steps, self.weight)
             {
                 return false;
             }
@@ -361,10 +428,23 @@ impl IcalRecurExpand {
     /// The buffer comes out sorted and free of duplicates without being made
     /// so: days are walked forward, and the three time lists were sorted and
     /// deduplicated once when the expansion was built.
-    fn collect(&mut self) {
+    ///
+    /// The candidates are paid for before any is built, a year of seconds
+    /// being 31 million of them, `BYSETPOS` trying every position on each:
+    /// `false` when the steps left do not cover them.
+    fn collect(&mut self, steps: &mut u64) -> bool {
+        let hours = self.hours.len() as u64;
+        let minutes = self.minutes.len() as u64;
+        let seconds = self.seconds.len() as u64;
+        let price = 1 + self.rule.by_set_pos.len().div_ceil(4) as u64;
+
         match self.rule.freq {
             IcalRecurFreq::Secondly => self.buffer.push(self.cursor),
             IcalRecurFreq::Minutely => {
+                if !spend(steps, price * seconds) {
+                    return false;
+                }
+
                 for second in &self.seconds {
                     self.buffer.push(IcalRecurDateTime {
                         second: *second,
@@ -373,6 +453,10 @@ impl IcalRecurExpand {
                 }
             }
             IcalRecurFreq::Hourly => {
+                if !spend(steps, price * minutes * seconds) {
+                    return false;
+                }
+
                 for minute in &self.minutes {
                     for second in &self.seconds {
                         self.buffer.push(IcalRecurDateTime {
@@ -384,9 +468,21 @@ impl IcalRecurExpand {
                 }
             }
             _ => {
-                let mut days = self.matching_days();
+                let mut days = self.matching_days(steps);
 
-                days.extend(self.skipped_days());
+                if self.rule.skip != IcalRecurSkip::Omit {
+                    if !spend(steps, 16 + 16 * self.rule.size()) {
+                        return false;
+                    }
+
+                    days.extend(self.skipped_days());
+                }
+
+                let times = price * hours * minutes * seconds;
+
+                if !spend(steps, times.saturating_mul(days.len() as u64)) {
+                    return false;
+                }
 
                 for day in days {
                     let date = date_of(day);
@@ -415,6 +511,7 @@ impl IcalRecurExpand {
         }
 
         self.apply_set_pos();
+        true
     }
 
     /// Keeps only the candidates `BYSETPOS` names, order preserved.
@@ -619,8 +716,9 @@ impl IcalRecurExpand {
     /// Walked a month at a time, a month `BYMONTH` leaves out skipped whole,
     /// and the civil date stepped along rather than recomputed per day: a
     /// yearly rule otherwise converts 365 day numbers per period, which is
-    /// most of what expanding a `VTIMEZONE` costs.
-    fn matching_days(&self) -> Vec<i64> {
+    /// most of what expanding a `VTIMEZONE` costs. The list stops short once
+    /// no step is left.
+    fn matching_days(&self, steps: &mut u64) -> Vec<i64> {
         let (first, last) = self.period_days();
         let mut days = Vec::new();
         let mut day = first;
@@ -641,6 +739,12 @@ impl IcalRecurExpand {
                 || admitted
                     .as_ref()
                     .is_some_and(|(_, months)| months.contains(&month));
+
+            let tried = if admits { end - day + 1 } else { 0 };
+
+            if !spend(steps, self.weight * (1 + tried as u64)) {
+                break;
+            }
 
             if admits {
                 for (offset, at) in (day..=end).enumerate() {
@@ -827,48 +931,8 @@ impl Iterator for IcalRecurExpand {
     type Item = IcalRecurDateTime;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while !self.done {
-            while self.index < self.buffer.len() {
-                let candidate = self.buffer[self.index];
-                self.index += 1;
-
-                if candidate < self.start {
-                    continue;
-                }
-
-                // NOTE: RFC 5545 3.3.10 ignores an instance at a nonexistent
-                // local time and forbids counting it, so a gap is skipped
-                // before either bound is consulted and before `emitted` rises.
-                if self
-                    .zone
-                    .as_mut()
-                    .is_some_and(|zone| zone.is_gap(candidate))
-                {
-                    continue;
-                }
-
-                if self.rule.until.is_some_and(|until| candidate > until)
-                    || self.rule.count.is_some_and(|count| self.emitted >= count)
-                {
-                    self.done = true;
-                    return None;
-                }
-
-                self.emitted += 1;
-
-                if self.floor.is_some_and(|floor| candidate < floor) {
-                    continue;
-                }
-
-                return Some(candidate);
-            }
-
-            if !self.fill() {
-                self.done = true;
-            }
-        }
-
-        None
+        let mut steps = u64::MAX;
+        self.next_within(&mut steps)
     }
 }
 

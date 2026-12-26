@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Added `IcalRecurTimeline::of_uid_within`, `expand_within` and `first_within`, `IcalAlarms::of_uid_within` and `firings_within`, and `tzdb::zones_within`: what their plain twins give, within a number of steps.
+
+  A calendar nobody vouches for can ask for endless work, such as a rule recurring every second or an alarm repeating four billion times. Each call lowers the steps it is given and answers `None` once none is left.
+
+- Added `IcalAlarms::holders` and `IcalAlarms::timeline`, the components whose alarms fire and the occurrences they count from. `firings_within` gives each firing with its occurrence.
+- Added `IcalTzTransitions::zone`, the zone whose transitions they are.
+
 ### Fixed
 
 - Fixed an override naming no `start` being read from JSCalendar at the start of its series: it starts at its recurrence id, its end or due date with it. An occurrence moved onto the start of its series now says so.
@@ -14,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Fixed what an `ATTENDEE`, `ORGANIZER`, `LOCATION`, `VLOCATION`, `CONFERENCE`, `ATTACH`, `VALARM` or `RELATED-TO` has no word for being lost from JSCalendar, such as the roles of a participant, its `locationId` or the `size` of a link: each member rides a `JSPROP` and comes back.
 - Fixed a `JSPROP` pointing inside a member the conversion wrote being ignored, and the key of a location or participant that converts to a component being lost.
 - Fixed a rule ending before its `UNTIL`: the last hour or minute of a rule with a `BYMINUTE` or `BYSECOND`, and the December days of its last `BYWEEKNO=1`, could be left out, or left in when an `EXRULE` was to remove them.
+- Fixed the alarms of an event listed twice being those of the wrong revision: they are read from the highest `SEQUENCE`, as its occurrences are.
+- Fixed a walk over a window following a rule that matches nothing more to the year 9999, and a series of many overrides being read in quadratic time.
 
 ## [0.7.3] - 2026-11-20
 

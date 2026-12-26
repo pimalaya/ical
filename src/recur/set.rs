@@ -42,14 +42,16 @@
 //! [`with_override_in`](IcalRecurSet::with_override_in) take them. Without
 //! them, or on a floating clock, a time is compared as it is written.
 
-use alloc::{string::String, vec, vec::Vec};
+use core::cmp::Reverse;
+
+use alloc::{format, string::String, vec, vec::Vec};
 
 use crate::{
     component::{IcalComponent, IcalComponentKind, IcalComponentName},
     param::IcalParam,
     prop::{IcalProp, IcalPropKind, IcalPropName},
-    recur::{IcalRecurDateTime, IcalRecurRule, IcalRecurRuleError, expand::IcalRecurExpand},
-    tz::IcalTz,
+    recur::{IcalRecurDateTime, IcalRecurRule, IcalRecurRuleError, expand::IcalRecurExpand, spend},
+    tz::{IcalTz, IcalTzTransitions, Zones},
     value::IcalValue,
 };
 
@@ -91,16 +93,19 @@ impl IcalRecurZone {
         &self,
         local: IcalRecurDateTime,
         to: &Self,
-        zones: &[IcalTz],
+        zones: &mut Zones<'_>,
+        steps: &mut u64,
     ) -> IcalRecurDateTime {
-        let find = |id: &str| zones.iter().find(|zone| zone.id == id);
+        if !spend(steps, self.size()) {
+            return local;
+        }
 
         let instant = match self {
             _ if self == to => return local,
             Self::Floating => return local,
             Self::Utc => local.seconds(),
-            Self::Tz(id) => match find(id) {
-                Some(zone) => zone.resolve(local).literal_instant(local),
+            Self::Tz(id) => match zones.get(id, steps) {
+                Some(zone) => zone.resolve_within(local, steps).literal_instant(local),
                 None => return local,
             },
         };
@@ -108,7 +113,18 @@ impl IcalRecurZone {
         match to {
             Self::Floating => local,
             Self::Utc => IcalRecurDateTime::from_seconds(instant),
-            Self::Tz(id) => find(id).map_or(local, |zone| zone.local(instant)),
+            Self::Tz(id) => match zones.get(id, steps) {
+                Some(zone) => zone.local_within(instant, steps),
+                None => local,
+            },
+        }
+    }
+
+    /// What copying or comparing it costs, in steps.
+    pub(crate) fn size(&self) -> u64 {
+        match self {
+            Self::Tz(id) => 1 + id.len() as u64 / 64,
+            _ => 1,
         }
     }
 }
@@ -153,17 +169,30 @@ impl IcalRecurOverride {
         zone: &IcalRecurZone,
         zones: &[IcalTz],
     ) -> Option<Self> {
+        let mut steps = u64::MAX;
+        let mut zones = Zones::of(zones, &mut steps);
+
+        Self::read(component, zone, &mut zones, &mut steps)
+    }
+
+    /// [`of_component`](Self::of_component), through zones held already.
+    fn read(
+        component: &IcalComponent<'_>,
+        zone: &IcalRecurZone,
+        zones: &mut Zones<'_>,
+        steps: &mut u64,
+    ) -> Option<Self> {
         let recurrence_id = component
             .props
             .iter()
             .find(|prop| matches!(prop.name, IcalPropName::Kind(IcalPropKind::RecurrenceId)))?;
 
-        let id = date_of(recurrence_id, zone, zones);
+        let id = date_of(recurrence_id, zone, zones, steps);
         let this_and_future = recurrence_id.params.iter().any(|param| {
             matches!(param, IcalParam::Range(range) if range.eq_ignore_ascii_case("THISANDFUTURE"))
         });
 
-        let start = anchor_of(component).and_then(|prop| date_of(prop, zone, zones));
+        let start = anchor_of(component).and_then(|prop| date_of(prop, zone, zones, steps));
 
         Some(Self {
             id: id?,
@@ -222,6 +251,19 @@ impl IcalRecurSet {
     /// written on another clock than its `DTSTART`'s told on that one through
     /// the zones `zones` defines (see the [module](self) header).
     pub fn of_component_in(component: &IcalComponent<'_>, zones: &[IcalTz]) -> Self {
+        let mut steps = u64::MAX;
+        let mut zones = Zones::of(zones, &mut steps);
+
+        Self::read(component, &mut zones, &mut steps)
+    }
+
+    /// [`of_component_in`](Self::of_component_in), through zones held
+    /// already, the set stopping short once no step is left.
+    pub(crate) fn read(
+        component: &IcalComponent<'_>,
+        zones: &mut Zones<'_>,
+        steps: &mut u64,
+    ) -> Self {
         let mut set = Self::default();
         let mut timed = false;
 
@@ -239,13 +281,17 @@ impl IcalRecurSet {
             };
 
             match kind {
-                IcalPropKind::RRule => set.rules.extend(rule_of(prop, &set.zone, zones)),
-                IcalPropKind::ExRule => set.exrules.extend(rule_of(prop, &set.zone, zones)),
-                IcalPropKind::RDate => set
-                    .dates
-                    .extend(dates_of(prop, &set.zone, zones).map(|(date, _)| date)),
+                IcalPropKind::RRule => set.rules.extend(rule_of(prop, &set.zone, zones, steps)),
+                IcalPropKind::ExRule => {
+                    set.exrules.extend(rule_of(prop, &set.zone, zones, steps));
+                }
+                IcalPropKind::RDate => {
+                    for (date, _) in dates_of(prop, &set.zone, zones, steps) {
+                        set.dates.push(date);
+                    }
+                }
                 IcalPropKind::ExDate => {
-                    for (date, day) in dates_of(prop, &set.zone, zones) {
+                    for (date, day) in dates_of(prop, &set.zone, zones, steps) {
                         match day && timed {
                             true => set.exdays.push(date),
                             false => set.exdates.push(date),
@@ -306,14 +352,17 @@ impl IcalRecurSet {
     /// rather than through the calendar's own `VTIMEZONE`s alone, such as the
     /// list `tzdb::zones` completes from the database.
     pub fn of_uid_in(components: &[IcalComponent<'_>], uid: &str, zones: &[IcalTz]) -> Self {
-        let (_, mut set, overrides) = read_uid(components, uid, zones);
+        let mut steps = u64::MAX;
+        let mut zones = Zones::of(zones, &mut steps);
+        let (_, mut set, overrides) = read_uid(components, uid, &mut zones, &mut steps);
         set.overrides = overrides.into_iter().map(|(over, _)| over).collect();
         set
     }
 
     /// Walk the set, lazily, in identity order.
     pub fn expand(&self) -> IcalRecurSetExpand<'_> {
-        self.walk(None)
+        let mut steps = u64::MAX;
+        self.walk(None, &mut steps)
     }
 
     /// Walk the set against a time zone, dropping the instances its rules
@@ -323,10 +372,10 @@ impl IcalRecurSet {
     /// an instance, it names one, so a date written into one is as deliberate
     /// as a lone `DTSTART` and is kept whatever the zone says of it.
     pub fn expand_in_zone(&self, zone: &IcalTz) -> IcalRecurSetExpand<'_> {
-        self.walk(Some(zone))
+        let mut steps = u64::MAX;
+        self.walk(Some(&IcalTzTransitions::of_zone(zone.clone())), &mut steps)
     }
 
-    /// The walk both expansions are, with and without a zone to filter by.
     /// Whether every rule of the set ends on a day before its `DTSTART`.
     ///
     /// RFC 5545 3.8.5.3 counts `DTSTART` as the first instance, but such a
@@ -348,14 +397,25 @@ impl IcalRecurSet {
                 .all(|rule| rule.until.is_some_and(|until| day(until) < day(start)))
     }
 
-    fn walk(&self, zone: Option<&IcalTz>) -> IcalRecurSetExpand<'_> {
-        let start = self.start;
+    /// The walk both expansions are, with and without a zone to filter by,
+    /// each rule holding a copy of it. It walks nowhere when the steps left
+    /// do not cover those.
+    pub(crate) fn walk(
+        &self,
+        zone: Option<&IcalTzTransitions>,
+        steps: &mut u64,
+    ) -> IcalRecurSetExpand<'_> {
+        let rules = (self.rules.len() + self.exrules.len()) as u64;
+        let zoned = zone.map_or(0, IcalTzTransitions::size);
+        let paid = spend(steps, 1 + self.size() + rules.saturating_mul(zoned));
+
+        let start = self.start.filter(|_| paid);
 
         let stream = |rule: &IcalRecurRule| {
             let expand = IcalRecurExpand::new(rule.clone(), start?);
 
             Some(match zone {
-                Some(zone) => expand.in_zone(zone.clone()),
+                Some(zone) => expand.in_transitions(zone.clone()),
                 None => expand,
             })
         };
@@ -373,8 +433,10 @@ impl IcalRecurSet {
                     .filter(|_| !self.is_cut_before_start())
                     .into_iter()
                     .collect();
-                literals.extend(self.dates.iter().copied());
-                literals.extend(self.overrides.iter().map(|over| over.id));
+                if paid {
+                    literals.extend(self.dates.iter().copied());
+                    literals.extend(self.overrides.iter().map(|over| over.id));
+                }
                 literals.sort_unstable();
                 literals.dedup();
                 literals
@@ -383,7 +445,46 @@ impl IcalRecurSet {
             exrules: self.exrules.iter().filter_map(stream).collect(),
             exheads: vec![None; self.exrules.len()],
             last: None,
+            weight: 1 + (rules + self.overrides.len() as u64) / 8,
         }
+    }
+
+    /// Whether an `EXDATE` names an identity, or the day it falls on.
+    fn lists_excluded(&self, id: IcalRecurDateTime) -> bool {
+        let day = IcalRecurDateTime::date(id.year, id.month, id.day);
+
+        self.exdates.binary_search(&id).is_ok() || self.exdays.binary_search(&day).is_ok()
+    }
+
+    /// Whether the full walk yields the identity of an override, which it is
+    /// unless an `EXDATE` or an `EXRULE` removes it.
+    pub(crate) fn keeps(&self, id: IcalRecurDateTime, steps: &mut u64) -> bool {
+        if self.lists_excluded(id) {
+            return false;
+        }
+
+        let Some(start) = self.start else {
+            return true;
+        };
+
+        self.exrules.iter().all(|rule| {
+            if !spend(steps, 1 + rule.size()) {
+                return false;
+            }
+
+            let mut expand = IcalRecurExpand::new(rule.clone(), start);
+            expand.skip_to(id);
+            expand.stop_after(id);
+            expand.next_within(steps) != Some(id)
+        })
+    }
+
+    /// What copying it costs, in steps.
+    pub(crate) fn size(&self) -> u64 {
+        let dates = self.dates.len() + self.exdates.len() + self.exdays.len();
+        let rules = self.rules.iter().chain(&self.exrules);
+
+        (dates + self.overrides.len()) as u64 + rules.map(|rule| 1 + rule.size()).sum::<u64>()
     }
 }
 
@@ -402,17 +503,33 @@ pub struct IcalRecurSetExpand<'a> {
     exrules: Vec<IcalRecurExpand>,
     exheads: Vec<Option<IcalRecurDateTime>>,
     last: Option<IcalRecurDateTime>,
+    /// What placing one identity costs, in steps: every rule is asked for its
+    /// next, every override for its own.
+    weight: u64,
 }
 
 impl Iterator for IcalRecurSetExpand<'_> {
     type Item = IcalRecurOccurrence;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let id = self.next_id()?;
+        let mut steps = u64::MAX;
+        self.next_within(&mut steps)
+    }
+}
 
-            if self.excluded(id) {
+impl IcalRecurSetExpand<'_> {
+    /// The next occurrence, `None` once the walk is over or no step is left,
+    /// which the steps tell apart.
+    pub(crate) fn next_within(&mut self, steps: &mut u64) -> Option<IcalRecurOccurrence> {
+        loop {
+            let id = self.next_id(steps)?;
+
+            if self.excluded(id, steps) {
                 continue;
+            }
+
+            if *steps == 0 {
+                return None;
             }
 
             let over = self.set.overrides.iter().position(|over| over.id == id);
@@ -425,9 +542,7 @@ impl Iterator for IcalRecurSetExpand<'_> {
             return Some(IcalRecurOccurrence { id, start, over });
         }
     }
-}
 
-impl IcalRecurSetExpand<'_> {
     /// Skips every identity before `from`, so that the next occurrence yielded
     /// is the first whose identity is at or after it.
     ///
@@ -456,14 +571,28 @@ impl IcalRecurSetExpand<'_> {
         self
     }
 
-    /// The next identity in chronological order, deduplicated across sources.
-    fn next_id(&mut self) -> Option<IcalRecurDateTime> {
+    /// Ends every rule after `until` at the latest, before any occurrence is
+    /// asked for.
+    pub(crate) fn stop_after(&mut self, until: IcalRecurDateTime) {
+        for stream in self.streams.iter_mut().chain(&mut self.exrules) {
+            stream.stop_after(until);
+        }
+    }
+
+    /// The next identity in chronological order, deduplicated across sources,
+    /// `None` once no step is left too, a rule out of steps reading as one
+    /// that is over.
+    fn next_id(&mut self, steps: &mut u64) -> Option<IcalRecurDateTime> {
         loop {
             if !self.primed {
                 for (index, stream) in self.streams.iter_mut().enumerate() {
-                    self.heads[index] = stream.next();
+                    self.heads[index] = stream.next_within(steps);
                 }
                 self.primed = true;
+            }
+
+            if !spend(steps, self.weight) {
+                return None;
             }
 
             let from_rules = self.heads.iter().flatten().min().copied();
@@ -480,7 +609,7 @@ impl IcalRecurSetExpand<'_> {
             // and an RDATE both name is yielded once.
             for (index, head) in self.heads.iter_mut().enumerate() {
                 if *head == Some(next) {
-                    *head = self.streams[index].next();
+                    *head = self.streams[index].next_within(steps);
                 }
             }
             if from_literals == Some(next) {
@@ -500,14 +629,8 @@ impl IcalRecurSetExpand<'_> {
     }
 
     /// Whether an identity is excluded, by an `EXDATE` or an `EXRULE`.
-    fn excluded(&mut self, id: IcalRecurDateTime) -> bool {
-        if self.set.exdates.binary_search(&id).is_ok() {
-            return true;
-        }
-
-        let day = IcalRecurDateTime::date(id.year, id.month, id.day);
-
-        if self.set.exdays.binary_search(&day).is_ok() {
+    fn excluded(&mut self, id: IcalRecurDateTime, steps: &mut u64) -> bool {
+        if self.set.lists_excluded(id) {
             return true;
         }
 
@@ -515,7 +638,7 @@ impl IcalRecurSetExpand<'_> {
             // NOTE: Advance this exception stream up to the candidate: it is
             // sorted, so anything it has already passed can never match again.
             while self.exheads[index].is_none_or(|head| head < id) {
-                match stream.next() {
+                match stream.next_within(steps) {
                     Some(next) => self.exheads[index] = Some(next),
                     None => break,
                 }
@@ -556,22 +679,25 @@ pub(crate) fn text_of<'v>(value: &'v IcalValue<'_>) -> Option<&'v str> {
 fn date_of(
     prop: &IcalProp<'_>,
     zone: &IcalRecurZone,
-    zones: &[IcalTz],
+    zones: &mut Zones<'_>,
+    steps: &mut u64,
 ) -> Option<IcalRecurDateTime> {
     let text = text_of(&prop.value)?;
     let local = IcalRecurDateTime::parse(text).ok()?;
 
-    Some(IcalRecurZone::of(&prop.params, text).tell(local, zone, zones))
+    Some(IcalRecurZone::of(&prop.params, text).tell(local, zone, zones, steps))
 }
 
 /// Every civil date a list property names, told on `zone`'s clock, and
 /// whether it is written as a date. A period item (`start/end` or
-/// `start/duration`, which `RDATE` admits) contributes its start.
-fn dates_of<'p>(
-    prop: &'p IcalProp<'_>,
-    zone: &'p IcalRecurZone,
-    zones: &'p [IcalTz],
-) -> impl Iterator<Item = (IcalRecurDateTime, bool)> + 'p {
+/// `start/duration`, which `RDATE` admits) contributes its start. An item is
+/// in UTC or on the property's own clock, which is read once for all.
+fn dates_of(
+    prop: &IcalProp<'_>,
+    zone: &IcalRecurZone,
+    zones: &mut Zones<'_>,
+    steps: &mut u64,
+) -> Vec<(IcalRecurDateTime, bool)> {
     // NOTE: A single-valued RDATE or EXDATE, however it was built, reads as a
     // list of one.
     let items: Vec<&str> = match &prop.value {
@@ -579,13 +705,29 @@ fn dates_of<'p>(
         value => text_of(value).into_iter().collect(),
     };
 
-    items.into_iter().filter_map(move |item| {
-        let start = item.split('/').next().unwrap_or(item);
-        let local = IcalRecurDateTime::parse(start).ok()?;
-        let told = IcalRecurZone::of(&prop.params, start).tell(local, zone, zones);
+    let named = IcalRecurZone::of(&prop.params, "");
+    let mut dates = Vec::new();
 
-        Some((told, is_date(start)))
-    })
+    for item in items {
+        if !spend(steps, 1) {
+            break;
+        }
+
+        let start = item.split('/').next().unwrap_or(item);
+
+        let Ok(local) = IcalRecurDateTime::parse(start) else {
+            continue;
+        };
+
+        let clock = match start.ends_with(['Z', 'z']) {
+            true => &IcalRecurZone::Utc,
+            false => &named,
+        };
+
+        dates.push((clock.tell(local, zone, zones, steps), is_date(start)));
+    }
+
+    dates
 }
 
 /// Whether a date-ish text is a `DATE` rather than a `DATE-TIME`.
@@ -595,7 +737,12 @@ fn is_date(text: &str) -> bool {
 
 /// The rule a recurrence property states, when it states a readable one, its
 /// `UNTIL` told on `zone`'s clock when it is written in UTC.
-fn rule_of(prop: &IcalProp<'_>, zone: &IcalRecurZone, zones: &[IcalTz]) -> Option<IcalRecurRule> {
+fn rule_of(
+    prop: &IcalProp<'_>,
+    zone: &IcalRecurZone,
+    zones: &mut Zones<'_>,
+    steps: &mut u64,
+) -> Option<IcalRecurRule> {
     let IcalValue::Recur(recur) = &prop.value else {
         return None;
     };
@@ -613,7 +760,7 @@ fn rule_of(prop: &IcalProp<'_>, zone: &IcalRecurZone, zones: &[IcalTz]) -> Optio
     });
 
     if utc && let Some(until) = rule.until {
-        rule.until = Some(IcalRecurZone::Utc.tell(until, zone, zones));
+        rule.until = Some(IcalRecurZone::Utc.tell(until, zone, zones, steps));
     }
 
     Some(rule)
@@ -621,8 +768,9 @@ fn rule_of(prop: &IcalProp<'_>, zone: &IcalRecurZone, zones: &[IcalTz]) -> Optio
 
 /// A rule read part by part, a part whose value is malformed dropped rather
 /// than the whole rule, so `COUNT=-1` beside a sound `UNTIL` still bounds by
-/// the `UNTIL`. The strict reading stays [`IcalRecurRule::parse`]'s, and
-/// validation reports the part.
+/// the `UNTIL`. What one part reads as depends on no other but `FREQ`, so
+/// each is tried beside that one alone. The strict reading stays
+/// [`IcalRecurRule::parse`]'s, and validation reports the part.
 fn parse_liberally(text: &str) -> Result<IcalRecurRule, IcalRecurRuleError> {
     let parts: Vec<&str> = text
         .split(';')
@@ -637,12 +785,11 @@ fn parse_liberally(text: &str) -> Result<IcalRecurRule, IcalRecurRuleError> {
     // NOTE: FREQ first, so every other part is tried against a rule that
     // has one.
     let mut kept: Vec<&str> = parts.iter().copied().filter(is_freq).take(1).collect();
+    let freq = kept.first().copied().unwrap_or_default();
 
     for part in parts.iter().filter(|part| !is_freq(part)) {
-        kept.push(part);
-
-        if IcalRecurRule::parse(&kept.join(";")).is_err() {
-            kept.pop();
+        if IcalRecurRule::parse(&format!("{freq};{part}")).is_ok() {
+            kept.push(part);
         }
     }
 
@@ -650,8 +797,9 @@ fn parse_liberally(text: &str) -> Result<IcalRecurRule, IcalRecurRuleError> {
 }
 
 /// The series one `UID` of a calendar reads as, its set with no override yet,
-/// and the overrides that stand against it, each with its component, in
-/// identity order.
+/// and the overrides that stand against it, in identity order, each component
+/// told by its place in `components`. What is read stops short once no step
+/// is left.
 ///
 /// The series is the component with no `RECURRENCE-ID` and the highest
 /// `SEQUENCE` (RFC 5545 3.8.7.4), the last listed of equals. Of the overrides
@@ -659,67 +807,75 @@ fn parse_liberally(text: &str) -> Result<IcalRecurRule, IcalRecurRuleError> {
 /// equals. An override carrying a rule of its own, with a lower `SEQUENCE`
 /// than the series, and naming an instance the series does not generate, is
 /// a former series a reschedule left behind, and is dropped.
-#[allow(clippy::type_complexity)]
-pub(crate) fn read_uid<'c, 'v>(
-    components: &'c [IcalComponent<'v>],
+pub(crate) fn read_uid(
+    components: &[IcalComponent<'_>],
     uid: &str,
-    zones: &[IcalTz],
-) -> (
-    Option<&'c IcalComponent<'v>>,
-    IcalRecurSet,
-    Vec<(IcalRecurOverride, &'c IcalComponent<'v>)>,
-) {
+    zones: &mut Zones<'_>,
+    steps: &mut u64,
+) -> (Option<usize>, IcalRecurSet, Vec<(IcalRecurOverride, usize)>) {
+    let affordable = spend(steps, 4 * search(components, uid));
+
     let ours = || {
         components
             .iter()
-            .filter(move |component| uid_of(component) == Some(uid))
+            .enumerate()
+            .filter(move |(_, component)| affordable && uid_of(component) == Some(uid))
     };
 
     // NOTE: The series first, whatever order the calendar lists them in,
     // since an override is told on the series' clock.
     let series = ours()
-        .filter(|component| !has(component, IcalPropKind::RecurrenceId))
-        .max_by_key(|component| sequence_of(component));
+        .filter(|(_, component)| !has(component, IcalPropKind::RecurrenceId))
+        .max_by_key(|(_, component)| sequence_of(component));
 
     let set = series
-        .map(|series| IcalRecurSet::of_component_in(series, zones))
+        .map(|(_, series)| IcalRecurSet::read(series, zones, steps))
         .unwrap_or_default();
 
-    let floor = series.map_or(0, sequence_of);
-    let mut overrides: Vec<(IcalRecurOverride, &IcalComponent<'v>)> = Vec::new();
+    let floor = series.map_or(0, |(_, series)| sequence_of(series));
+    let mut overrides: Vec<(IcalRecurOverride, usize)> = Vec::new();
 
-    for component in ours().filter(|component| has(component, IcalPropKind::RecurrenceId)) {
-        let Some(over) = IcalRecurOverride::of_component(component, &set.zone, zones) else {
+    for (place, component) in ours().filter(|(_, c)| has(c, IcalPropKind::RecurrenceId)) {
+        let Some(over) = IcalRecurOverride::read(component, &set.zone, zones, steps) else {
             continue;
         };
 
         let stale = has(component, IcalPropKind::RRule)
             && sequence_of(component) < floor
-            && !generates(&set, over.id);
+            && !generates(&set, over.id, steps);
 
-        if stale {
-            continue;
+        if *steps == 0 {
+            break;
         }
 
-        match overrides.iter_mut().find(|(held, _)| held.id == over.id) {
-            Some(slot) if sequence_of(slot.1) < sequence_of(component) => {
-                *slot = (over, component);
-            }
-            Some(_) => {}
-            None => overrides.push((over, component)),
+        if !stale {
+            overrides.push((over, place));
         }
     }
 
-    overrides.sort_by_key(|(over, _)| over.id);
+    overrides
+        .sort_by_cached_key(|(over, place)| (over.id, Reverse(sequence_of(&components[*place]))));
+    overrides.dedup_by_key(|(over, _)| over.id);
 
-    (series, set, overrides)
+    (series.map(|(place, _)| place), set, overrides)
+}
+
+/// What looking through components for those of a `UID` costs, in steps.
+fn search(components: &[IcalComponent<'_>], uid: &str) -> u64 {
+    let looked: u64 = components
+        .iter()
+        .map(|component| 1 + component.props.len() as u64 / 8)
+        .sum();
+
+    looked.saturating_mul(1 + uid.len() as u64 / 64)
 }
 
 /// Whether a set with no override generates an identity.
-fn generates(set: &IcalRecurSet, id: IcalRecurDateTime) -> bool {
-    let mut walk = set.expand();
+fn generates(set: &IcalRecurSet, id: IcalRecurDateTime, steps: &mut u64) -> bool {
+    let mut walk = set.walk(None, steps);
     walk.skip_to(id);
-    walk.next().is_some_and(|occurrence| occurrence.id == id)
+    walk.next_within(steps)
+        .is_some_and(|occurrence| occurrence.id == id)
 }
 
 /// The `SEQUENCE` of a component, 0 when it carries none.
@@ -753,7 +909,7 @@ pub(crate) fn anchor_of<'a, 'v>(component: &'a IcalComponent<'v>) -> Option<&'a 
 }
 
 /// The `UID` of a component, if it carries one.
-pub(crate) fn uid_of<'a>(component: &'a IcalComponent<'_>) -> Option<&'a str> {
+fn uid_of<'a>(component: &'a IcalComponent<'_>) -> Option<&'a str> {
     component.props.iter().find_map(|prop| {
         if !matches!(prop.name, IcalPropName::Kind(IcalPropKind::Uid)) {
             return None;

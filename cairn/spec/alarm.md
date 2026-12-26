@@ -19,6 +19,29 @@ Each firing SHALL name the alarm (its index among the `VALARM`s of the component
 - WHEN its firings are listed over that day
 - THEN one firing comes out at 08:45Z, alarm 0, with no occurrence
 
+### Requirement: The components behind the firings
+
+The alarms SHALL be read from the components the occurrences are: of a `UID` stated several times, the series and the overrides of the highest `SEQUENCE` ([recurrence](./recurrence.md)), so the alarms of a revision replaced fire no more. `IcalAlarms::holders` SHALL name each of them once, by the identity a firing's `over` holds and its place among the components read, and `IcalAlarms::timeline` SHALL give the walk the occurrences come from, so a consumer reads what it tells of a firing, a summary or a start, without searching the calendar again.
+
+#### Scenario: Two revisions in one calendar
+- GIVEN a weekly series at `SEQUENCE:2` with a `-PT10M` alarm and the same event at `SEQUENCE:1` listed after it with a `-PT1H` alarm
+- WHEN its firings are listed
+- THEN each fires ten minutes before its start, none an hour before, and the holder is the first component
+
+### Requirement: Firings within a number of steps
+
+`IcalAlarms::of_uid_within` and `IcalAlarms::firings_within` SHALL read the alarms and list the firings within a number of steps ([recurrence](./recurrence.md)), an occurrence, an alarm tried on it, a repetition and a firing each costing some. `firings_within` SHALL give each firing with the occurrence it is counted from, start and end included, and none for an absolute trigger.
+
+#### Scenario: A repetition without end
+- GIVEN an alarm with `REPEAT:4294967295` and `DURATION:PT1S`
+- WHEN its firings are listed over a week within 200,000 steps
+- THEN the answer is `None`
+
+#### Scenario: A repetition leaving the window
+- GIVEN the same alarm with `DURATION:P1D`
+- WHEN its firings are listed over a week within 200,000 steps
+- THEN the week's come out, the repetitions past it costing nothing
+
 ### Requirement: A relative trigger counts from the start or the end
 
 A `TRIGGER` of value type `DURATION` SHALL count from the occurrence's start, or from its end with `RELATED=END` (RFC 5545 3.8.6.3). A `VEVENT`'s start SHALL be its `DTSTART`, and its end its `DTEND`, else `DTSTART` plus `DURATION`, else RFC 5545 3.6.1's default (the next day for a date, the start otherwise). A `VTODO`'s start SHALL be its `DTSTART`, and its end its `DUE`, else `DTSTART` plus `DURATION`; a `VTODO` with a `DTSTART` alone has no end.

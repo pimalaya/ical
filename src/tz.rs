@@ -50,8 +50,11 @@
 //! transition (RFC 5545 3.6.5), which is what makes a transition expressible
 //! in two local times at once, and what the gap and the fold are made of.
 
+use core::iter;
+
 use alloc::{
     borrow::Cow,
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec,
@@ -63,7 +66,7 @@ use crate::{
     ical::Ical,
     param::IcalParam,
     prop::{IcalPropKind, IcalPropName},
-    recur::{IcalRecurDateTime, set::IcalRecurSet},
+    recur::{IcalRecurDateTime, set::IcalRecurSet, spend},
     value::IcalValue,
 };
 
@@ -226,6 +229,11 @@ pub struct IcalTzTransitions {
 }
 
 impl IcalTzTransitions {
+    /// The zone held.
+    pub fn zone(&self) -> &IcalTz {
+        &self.zone
+    }
+
     /// Hold a zone, materialising nothing until something is asked of it.
     pub fn of_zone(zone: IcalTz) -> Self {
         Self {
@@ -239,20 +247,94 @@ impl IcalTzTransitions {
     /// The offset in force at a civil local time, or the gap or fold it is in,
     /// exactly as [`IcalTz::resolve`] answers it.
     pub fn resolve(&mut self, local: IcalRecurDateTime) -> IcalTzOffset {
-        if self.through.is_none_or(|through| local.year > through) {
-            let through = local.year.saturating_add(self.span);
-
-            self.transitions = self.zone.transitions(through);
-            self.through = Some(through);
-            self.span = self.span.saturating_mul(2);
-        }
-
-        IcalTz::offset(&self.transitions, local)
+        let mut steps = u64::MAX;
+        self.resolve_within(local, &mut steps)
     }
 
     /// Whether a civil local time is one the zone jumps over.
     pub fn is_gap(&mut self, local: IcalRecurDateTime) -> bool {
-        matches!(self.resolve(local), IcalTzOffset::Gap { .. })
+        let mut steps = u64::MAX;
+        self.is_gap_within(local, &mut steps)
+    }
+
+    /// [`resolve`](Self::resolve), an answer worth nothing once no step is
+    /// left.
+    pub(crate) fn resolve_within(
+        &mut self,
+        local: IcalRecurDateTime,
+        steps: &mut u64,
+    ) -> IcalTzOffset {
+        self.hold(local.year, steps);
+        IcalTz::offset(&self.transitions, local)
+    }
+
+    /// [`is_gap`](Self::is_gap), an answer worth nothing once no step is
+    /// left.
+    pub(crate) fn is_gap_within(&mut self, local: IcalRecurDateTime, steps: &mut u64) -> bool {
+        matches!(self.resolve_within(local, steps), IcalTzOffset::Gap { .. })
+    }
+
+    /// The local time the zone's clock shows at an instant, exactly as
+    /// [`IcalTz::local`] answers it, worth nothing once no step is left.
+    pub(crate) fn local_within(&mut self, instant: i64, steps: &mut u64) -> IcalRecurDateTime {
+        self.hold(IcalTz::local_year(instant), steps);
+        IcalTz::shown(&self.transitions, instant)
+    }
+
+    /// Materialises the transitions up to a year, unless they are held.
+    fn hold(&mut self, year: i32, steps: &mut u64) {
+        if spend(steps, 1) && self.through.is_none_or(|through| year > through) {
+            let through = year.saturating_add(self.span);
+
+            self.transitions = self.zone.transitions_within(through, steps);
+            self.through = Some(through);
+            self.span = self.span.saturating_mul(2);
+        }
+    }
+
+    /// What copying it costs, in steps.
+    pub(crate) fn size(&self) -> u64 {
+        self.zone.size() + self.transitions.len() as u64
+    }
+}
+
+/// The zones one reading resolves through, each held once it is asked for,
+/// so a component naming a thousand dates reads its zone once.
+pub(crate) struct Zones<'z> {
+    zones: &'z [IcalTz],
+    /// Where each name is first defined, the first definition winning.
+    names: BTreeMap<&'z str, usize>,
+    held: BTreeMap<usize, IcalTzTransitions>,
+}
+
+impl<'z> Zones<'z> {
+    pub(crate) fn of(zones: &'z [IcalTz], steps: &mut u64) -> Self {
+        let mut names = BTreeMap::new();
+
+        for (index, zone) in zones.iter().enumerate() {
+            names.entry(zone.id.as_str()).or_insert(index);
+        }
+
+        spend(steps, zones.len() as u64);
+
+        Self {
+            zones,
+            names,
+            held: BTreeMap::new(),
+        }
+    }
+
+    /// The zone of a name, `None` when none has it.
+    pub(crate) fn get(&mut self, id: &str, steps: &mut u64) -> Option<&mut IcalTzTransitions> {
+        let index = *self.names.get(id)?;
+        let zones = self.zones;
+
+        spend(steps, 1 + id.len() as u64 / 64);
+
+        Some(self.held.entry(index).or_insert_with(|| {
+            spend(steps, zones[index].size());
+            IcalTzTransitions::of_zone(zones[index].clone())
+        }))
     }
 }
 
@@ -472,11 +554,21 @@ impl IcalTz {
     /// the Unix epoch: the inverse of a resolution, and never ambiguous, since
     /// every instant has exactly one offset in force.
     pub fn local(&self, instant: i64) -> IcalRecurDateTime {
-        // NOTE: A local time is less than a day from its instant, so the
-        // transitions through the next year hold the one in force.
-        let year = IcalRecurDateTime::from_seconds(instant).year;
-        let transitions = self.transitions(year.saturating_add(1));
+        Self::shown(&self.transitions(Self::local_year(instant)), instant)
+    }
 
+    /// The year transitions are materialised up to for the local time at an
+    /// instant: the next one, a local time being less than a day from its
+    /// instant.
+    fn local_year(instant: i64) -> i32 {
+        IcalRecurDateTime::from_seconds(instant)
+            .year
+            .saturating_add(1)
+    }
+
+    /// The local time a materialised transition list shows at an instant, the
+    /// one answer both [`local`](Self::local) and [`IcalTzTransitions`] give.
+    fn shown(transitions: &[IcalTzTransition], instant: i64) -> IcalRecurDateTime {
         let index = transitions.partition_point(|transition| {
             transition.local.seconds() - i64::from(transition.from) <= instant
         });
@@ -503,12 +595,23 @@ impl IcalTz {
     /// observance past that budget, its source order deciding, is read as
     /// taking effect no more.
     pub fn transitions(&self, through: i32) -> Vec<IcalTzTransition> {
+        let mut steps = u64::MAX;
+        self.transitions_within(through, &mut steps)
+    }
+
+    /// [`transitions`](Self::transitions), the list stopping short once no
+    /// step is left.
+    pub(crate) fn transitions_within(
+        &self,
+        through: i32,
+        steps: &mut u64,
+    ) -> Vec<IcalTzTransition> {
         let mut transitions = Vec::new();
 
         for observance in &self.observances {
             let budget = Self::TRANSITIONS_MAX - transitions.len();
 
-            for onset in observance.walk().take(budget) {
+            for onset in observance.walk_within(steps).take(budget) {
                 let transition = IcalTzTransition {
                     local: onset,
                     from: observance.from,
@@ -527,6 +630,12 @@ impl IcalTz {
 
         transitions.sort_unstable_by_key(|transition| transition.local);
         transitions
+    }
+
+    /// What copying it costs, in steps.
+    pub(crate) fn size(&self) -> u64 {
+        let onsets = |observance: &IcalTzObservance| 1 + observance.onsets.size();
+        self.observances.iter().map(onsets).sum()
     }
 
     /// The offset a materialised transition list puts in force at a local
@@ -581,6 +690,18 @@ impl IcalTzObservance {
     pub fn walk(&self) -> impl Iterator<Item = IcalRecurDateTime> + '_ {
         self.onsets
             .expand()
+            .map(|onset| onset.start)
+            .take(Self::ONSETS_MAX)
+    }
+
+    /// [`walk`](Self::walk), over once no step is left.
+    pub(crate) fn walk_within<'a>(
+        &'a self,
+        steps: &'a mut u64,
+    ) -> impl Iterator<Item = IcalRecurDateTime> + 'a {
+        let mut walk = self.onsets.walk(None, steps);
+
+        iter::from_fn(move || walk.next_within(steps))
             .map(|onset| onset.start)
             .take(Self::ONSETS_MAX)
     }

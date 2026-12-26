@@ -42,7 +42,7 @@
 
 mod windows;
 
-use alloc::{borrow::ToOwned, format, string::String, vec, vec::Vec};
+use alloc::{borrow::ToOwned, collections::BTreeSet, format, string::String, vec, vec::Vec};
 
 use jiff::{
     SignedDuration, Timestamp,
@@ -54,7 +54,7 @@ use crate::{
     component::IcalComponent,
     param::IcalParam,
     prop::{IcalProp, IcalPropKind},
-    recur::{IcalRecurDateTime, set::IcalRecurSet},
+    recur::{IcalRecurDateTime, set::IcalRecurSet, spend},
     tree::cst::IcalCst,
     tz::{IcalTz, IcalTzObservance},
     value::{IcalValue, datetime::IcalDateTime, recur::IcalRecur, utc_offset::IcalUtcOffset},
@@ -80,6 +80,10 @@ const AGREEING_TRANSITIONS: usize = 2;
 /// A zone shifting at all shifts twice a year, so a handful is
 /// generous, and it bounds the search over a zone that never shifts.
 const SEARCH_SPAN: usize = 8;
+
+/// What reading a zone from the database costs, in steps, its transitions
+/// aside.
+const DATABASE: u64 = 1_000;
 
 /// Whether an IANA name resolves to a zone this module can rebuild.
 ///
@@ -213,20 +217,38 @@ pub fn zone(tzid: &str, through: i32) -> Option<IcalTz> {
 ///
 /// A name neither defines is left out, and a time under it reads floating.
 pub fn zones(components: &[IcalComponent<'_>], through: i32) -> Vec<IcalTz> {
+    let mut steps = u64::MAX;
+    read(components, through, &mut steps)
+}
+
+/// [`zones`] within `steps`, lowered by what the reading takes, `None` once
+/// none is left (see the [recurrence](crate::recur) header).
+pub fn zones_within(
+    components: &[IcalComponent<'_>],
+    through: i32,
+    steps: &mut u64,
+) -> Option<Vec<IcalTz>> {
+    let zones = read(components, through, steps);
+    (*steps > 0).then_some(zones)
+}
+
+/// What both readings are, stopping short once no step is left.
+fn read(components: &[IcalComponent<'_>], through: i32, steps: &mut u64) -> Vec<IcalTz> {
     let mut zones: Vec<IcalTz> = IcalTz::of_components(components)
         .into_iter()
-        .map(|own| completed(own, through))
+        .map(|own| completed(own, through, steps))
         .collect();
+
+    let own: BTreeSet<String> = zones.iter().map(|zone| zone.id.clone()).collect();
+    let mut seen = BTreeSet::new();
     let mut named = Vec::new();
 
-    tzids(components, &mut named);
+    tzids(components, &mut seen, &mut named);
 
     for tzid in named {
-        if zones.iter().any(|zone| zone.id == tzid) {
-            continue;
-        }
-
-        if let Some(zone) = zone(tzid, through) {
+        if !own.contains(tzid)
+            && let Some(zone) = database(tzid, through, steps)
+        {
             zones.push(zone);
         }
     }
@@ -234,11 +256,26 @@ pub fn zones(components: &[IcalComponent<'_>], through: i32) -> Vec<IcalTz> {
     zones
 }
 
+/// The [`zone`] a name stands for, paid for before it is read.
+fn database(tzid: &str, through: i32, steps: &mut u64) -> Option<IcalTz> {
+    if !spend(steps, DATABASE) {
+        return None;
+    }
+
+    let zone = zone(tzid, through)?;
+    spend(steps, zone.size());
+    Some(zone)
+}
+
 /// The zone `tzid` names among `zones`, completed from the database as
 /// [`zones`] completes it, else the database's own.
+#[cfg(feature = "jscalendar")]
 pub(crate) fn zone_in(zones: &[IcalTz], tzid: &str, through: i32) -> Option<IcalTz> {
     match zones.iter().find(|zone| zone.id == tzid) {
-        Some(own) => Some(completed(own.clone(), through)),
+        Some(own) => {
+            let mut steps = u64::MAX;
+            Some(completed(own.clone(), through, &mut steps))
+        }
         None => zone(tzid, through),
     }
 }
@@ -253,7 +290,7 @@ pub(crate) fn zone_in(zones: &[IcalTz], tzid: &str, through: i32) -> Option<Ical
 /// definition truncated to the years its producer needed, which RFC 5545
 /// 3.6.5 forbids for a recurring component and producers write anyway. One
 /// disagreeing is the producer's own zone, and keeps its last offset.
-fn completed(mut own: IcalTz, through: i32) -> IcalTz {
+fn completed(mut own: IcalTz, through: i32, steps: &mut u64) -> IcalTz {
     let Some(earliest) = own
         .observances
         .iter()
@@ -263,20 +300,20 @@ fn completed(mut own: IcalTz, through: i32) -> IcalTz {
         return own;
     };
 
-    let Some(database) = zone(&own.id, through) else {
+    let Some(database) = database(&own.id, through, steps) else {
         return own;
     };
 
     let end = match own.until {
         Some(until) => Some(until),
-        None => truncated(&own, &database, through),
+        None => truncated(&own, &database, through, steps),
     };
 
     if let Some(until) = own.until {
-        own.observances = before(&own, until, through);
+        own.observances = before(&own, until, through, steps);
 
-        let own_offset = in_force(&own.observances, until);
-        let database_offset = in_force(&database.observances, until);
+        let own_offset = in_force(&own.observances, until, steps);
+        let database_offset = in_force(&database.observances, until, steps);
 
         // NOTE: The switch to the database's offset happens at the end
         // itself, which the database may state no transition at.
@@ -318,7 +355,7 @@ fn completed(mut own: IcalTz, through: i32) -> IcalTz {
 /// The end of a definition stating no `TZUNTIL`, as the instant of its
 /// latest onset: only when no observance recurs without end, and only when
 /// the offset it leaves in force is the one the database states there.
-fn truncated(own: &IcalTz, database: &IcalTz, through: i32) -> Option<i64> {
+fn truncated(own: &IcalTz, database: &IcalTz, through: i32, steps: &mut u64) -> Option<i64> {
     let endless = own.observances.iter().any(|observance| {
         observance
             .onsets
@@ -332,13 +369,13 @@ fn truncated(own: &IcalTz, database: &IcalTz, through: i32) -> Option<i64> {
     }
 
     let latest = own
-        .transitions(through)
+        .transitions_within(through, steps)
         .into_iter()
         .map(|transition| transition.local.seconds() - i64::from(transition.from))
         .max()?;
 
-    let own_offset = in_force(&own.observances, latest)?.1;
-    let database_offset = in_force(&database.observances, latest)?.1;
+    let own_offset = in_force(&own.observances, latest, steps)?.1;
+    let database_offset = in_force(&database.observances, latest, steps)?.1;
 
     (own_offset == database_offset).then_some(latest)
 }
@@ -346,14 +383,14 @@ fn truncated(own: &IcalTz, database: &IcalTz, through: i32) -> Option<i64> {
 /// A zone's observances cut to the onsets before an instant, each read as
 /// dated onsets up to the end of `through`, walking at most
 /// [`IcalTz::TRANSITIONS_MAX`] onsets in all.
-fn before(zone: &IcalTz, until: i64, through: i32) -> Vec<IcalTzObservance> {
+fn before(zone: &IcalTz, until: i64, through: i32, steps: &mut u64) -> Vec<IcalTzObservance> {
     let mut budget = IcalTz::TRANSITIONS_MAX;
     let mut observances = Vec::new();
 
     for observance in &zone.observances {
         let mut onsets = Vec::new();
 
-        for onset in observance.walk().take(budget) {
+        for onset in observance.walk_within(steps).take(budget) {
             budget -= 1;
 
             if onset.year > through {
@@ -400,13 +437,17 @@ fn dated(
 /// instant: the latest onset at or before it, else the offset the earliest
 /// says came before it, read as standard time. At most
 /// [`IcalTz::TRANSITIONS_MAX`] onsets are walked in all.
-fn in_force(observances: &[IcalTzObservance], instant: i64) -> Option<(bool, i32)> {
+fn in_force(
+    observances: &[IcalTzObservance],
+    instant: i64,
+    steps: &mut u64,
+) -> Option<(bool, i32)> {
     let mut budget = IcalTz::TRANSITIONS_MAX;
     let mut latest: Option<(i64, bool, i32)> = None;
     let mut earliest: Option<(i64, bool, i32)> = None;
 
     for observance in observances {
-        for onset in observance.walk().take(budget) {
+        for onset in observance.walk_within(steps).take(budget) {
             budget -= 1;
 
             let at = onset.seconds() - i64::from(observance.from);
@@ -432,19 +473,23 @@ fn in_force(observances: &[IcalTzObservance], instant: i64) -> Option<(bool, i32
 
 /// Every `TZID` a parameter names among components and their own, in order,
 /// once each.
-fn tzids<'a>(components: &'a [IcalComponent<'_>], named: &mut Vec<&'a str>) {
+fn tzids<'a>(
+    components: &'a [IcalComponent<'_>],
+    seen: &mut BTreeSet<&'a str>,
+    named: &mut Vec<&'a str>,
+) {
     for component in components {
         for prop in &component.props {
             for param in &prop.params {
                 if let IcalParam::TzId(tzid) = param
-                    && !named.contains(&tzid.as_ref())
+                    && seen.insert(tzid.as_ref())
                 {
                     named.push(tzid.as_ref());
                 }
             }
         }
 
-        tzids(&component.components, named);
+        tzids(&component.components, seen, named);
     }
 }
 
